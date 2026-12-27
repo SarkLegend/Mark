@@ -1,6 +1,6 @@
 [package]
 name = "mark"
-version = "0.2.2"
+version = "0.2.3"
 description = "Portable Windows stealth AI overlay"
 authors = ["Mark"]
 edition = "2021"
@@ -28,7 +28,7 @@ keyring = { version = "3", features = ["windows-native"] }
 raw-window-handle = "0.6"
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "html", "regex-fancy"] }
-windows = { version = "0.58", features = [
+windows = { version = "0.62", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",

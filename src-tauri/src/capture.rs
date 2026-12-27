@@ -1,6 +1,5 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::codecs::jpeg::JpegEncoder;
-use image::imageops::{resize, FilterType};
 use image::{RgbImage, RgbaImage};
 use std::io::Cursor;
 use xcap::Monitor;
@@ -123,52 +122,239 @@ pub fn clamp_crop_rect(
     Some((x0, y0, cw, ch))
 }
 
-pub fn rgba_rect_to_rgb(img: &RgbaImage, rx: u32, ry: u32, rw: u32, rh: u32) -> RgbImage {
-    let img_w = img.width();
-    let img_h = img.height();
-    assert!(
-        rx.saturating_add(rw) <= img_w && ry.saturating_add(rh) <= img_h,
-        "crop rect out of bounds"
-    );
-    let raw = img.as_raw();
-    let mut rgb_buf = Vec::with_capacity(rw as usize * rh as usize * 3);
-    if rx == 0 && ry == 0 && rw == img_w && rh == img_h {
-        for px in raw.as_chunks::<4>().0 {
-            rgb_buf.extend_from_slice(&px[..3]);
-        }
-    } else {
-        let stride = img_w as usize * 4;
-        let x_off = rx as usize * 4;
-        let row_bytes = rw as usize * 4;
-        for row in ry..(ry + rh) {
-            let start = row as usize * stride + x_off;
-            for px in raw[start..start + row_bytes].as_chunks::<4>().0 {
-                rgb_buf.extend_from_slice(&px[..3]);
-            }
-        }
-    }
-    RgbImage::from_raw(rw, rh, rgb_buf).expect("RGB buffer matches cropped dimensions")
+#[derive(Clone, Copy)]
+struct CropRect {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
 }
 
-fn encode_rgb_to_jpeg_base64(rgb: RgbImage) -> Result<String, String> {
-    let resized = if rgb.width() > MAX_SEND_WIDTH {
-        let target_h = ((rgb.height() as u64 * MAX_SEND_WIDTH as u64) / rgb.width() as u64)
-            .max(1) as u32;
-        resize(&rgb, MAX_SEND_WIDTH, target_h, FilterType::Triangle)
-    } else {
-        rgb
-    };
+const SCALE_FP: u64 = 256;
 
-    let mut out = Cursor::new(Vec::with_capacity(64 * 1024));
+#[inline]
+fn span_weights(idx: u32, src_len: u32, dst_len: u32) -> (usize, usize, u64, u64, u64) {
+    let f0 = (idx as u64) * (src_len as u64) * SCALE_FP / (dst_len as u64);
+    let f1 = ((idx as u64) + 1) * (src_len as u64) * SCALE_FP / (dst_len as u64);
+    let s0 = (f0 / SCALE_FP) as usize;
+    let s1 = ((f1 - 1) / SCALE_FP) as usize;
+    let sum_w = f1 - f0;
+    if s0 == s1 {
+        (s0, s1, sum_w, 0, sum_w)
+    } else {
+        let first_w = ((s0 as u64) + 1) * SCALE_FP - f0;
+        let last_w = f1 - (s1 as u64) * SCALE_FP;
+        (s0, s1, first_w, last_w, sum_w)
+    }
+}
+
+#[inline]
+fn load_rgb_pixel(px: &[u8], bgra: bool) -> (u64, u64, u64) {
+    if bgra {
+        (px[2] as u64, px[1] as u64, px[0] as u64)
+    } else {
+        (px[0] as u64, px[1] as u64, px[2] as u64)
+    }
+}
+
+fn pixels_rect_to_rgb_scaled(
+    raw: &[u8],
+    img_w: u32,
+    img_h: u32,
+    rect: CropRect,
+    bgra: bool,
+    max_w: u32,
+) -> RgbImage {
+    let expected = (img_w as usize)
+        .checked_mul(img_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .expect("image dimensions overflow");
+    assert!(raw.len() >= expected, "pixel buffer smaller than dimensions");
+    assert!(
+        rect.x.saturating_add(rect.w) <= img_w && rect.y.saturating_add(rect.h) <= img_h,
+        "crop rect out of bounds"
+    );
+
+    if rect.w <= max_w {
+        let mut rgb_buf = vec![0u8; rect.w as usize * rect.h as usize * 3];
+        let copy_row = |src_row: &[u8], dst_row: &mut [u8]| {
+            if bgra {
+                for (src, dst) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
+                {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                }
+            } else {
+                for (src, dst) in src_row
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
+                {
+                    dst[0] = src[0];
+                    dst[1] = src[1];
+                    dst[2] = src[2];
+                }
+            }
+        };
+        if rect.x == 0 && rect.y == 0 && rect.w == img_w && rect.h == img_h {
+            copy_row(&raw[..expected], &mut rgb_buf);
+        } else {
+            let stride = img_w as usize * 4;
+            let x_off = rect.x as usize * 4;
+            let row_bytes = rect.w as usize * 4;
+            let rgb_row_bytes = rect.w as usize * 3;
+            for (i, row) in (rect.y..(rect.y + rect.h)).enumerate() {
+                let start = row as usize * stride + x_off;
+                let dst_start = i * rgb_row_bytes;
+                copy_row(
+                    &raw[start..start + row_bytes],
+                    &mut rgb_buf[dst_start..dst_start + rgb_row_bytes],
+                );
+            }
+        }
+        return RgbImage::from_raw(rect.w, rect.h, rgb_buf)
+            .expect("RGB buffer matches cropped dimensions");
+    }
+
+    // Single-pass fixed-point box-area downscale straight from RGBA/BGRA to target RGB.
+    let tw = max_w.max(1);
+    let th = ((rect.h as u64 * tw as u64) / rect.w as u64).max(1) as u32;
+    let x_spans: Vec<(usize, usize, u64, u64, u64)> = (0..tw)
+        .map(|ox| span_weights(ox, rect.w, tw))
+        .collect();
+    let mut row_acc = vec![[0u64; 3]; tw as usize];
+    let mut rgb_buf = vec![0u8; tw as usize * th as usize * 3];
+    let stride = img_w as usize * 4;
+    let x_off = rect.x as usize * 4;
+    let row_bytes = rect.w as usize * 4;
+    let dst_stride = tw as usize * 3;
+
+    for oy in 0..th {
+        let (y0, y1, wy_first, wy_last, sum_wy) = span_weights(oy, rect.h, th);
+        row_acc.fill([0u64; 3]);
+        for sy in y0..=y1 {
+            let wy = if y0 == y1 || sy == y0 {
+                wy_first
+            } else if sy == y1 {
+                wy_last
+            } else {
+                SCALE_FP
+            };
+            let start = (rect.y as usize + sy) * stride + x_off;
+            let src_pixels = raw[start..start + row_bytes].as_chunks::<4>().0;
+            for (acc, &(x0, x1, wx_first, wx_last, _)) in row_acc.iter_mut().zip(x_spans.iter()) {
+                let (r0, g0, b0) = load_rgb_pixel(&src_pixels[x0], bgra);
+                let (mut sr, mut sg, mut sb) = (r0 * wx_first, g0 * wx_first, b0 * wx_first);
+                if x1 > x0 {
+                    if x1 > x0 + 1 {
+                        let (mut mr, mut mg, mut mb) = (0u64, 0u64, 0u64);
+                        for px in &src_pixels[x0 + 1..x1] {
+                            let (r, g, b) = load_rgb_pixel(px, bgra);
+                            mr += r;
+                            mg += g;
+                            mb += b;
+                        }
+                        sr += mr * SCALE_FP;
+                        sg += mg * SCALE_FP;
+                        sb += mb * SCALE_FP;
+                    }
+                    let (r1, g1, b1) = load_rgb_pixel(&src_pixels[x1], bgra);
+                    sr += r1 * wx_last;
+                    sg += g1 * wx_last;
+                    sb += b1 * wx_last;
+                }
+                acc[0] += sr * wy;
+                acc[1] += sg * wy;
+                acc[2] += sb * wy;
+            }
+        }
+        let dst_row = &mut rgb_buf[oy as usize * dst_stride..(oy as usize + 1) * dst_stride];
+        for ((acc, &(_, _, _, _, sum_wx)), dst) in row_acc
+            .iter()
+            .zip(x_spans.iter())
+            .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
+        {
+            let total_w = sum_wx * sum_wy;
+            let half = total_w / 2;
+            dst[0] = ((acc[0] + half) / total_w).min(255) as u8;
+            dst[1] = ((acc[1] + half) / total_w).min(255) as u8;
+            dst[2] = ((acc[2] + half) / total_w).min(255) as u8;
+        }
+    }
+
+    RgbImage::from_raw(tw, th, rgb_buf).expect("RGB buffer matches scaled dimensions")
+}
+
+#[cfg(test)]
+pub fn rgba_rect_to_rgb(img: &RgbaImage, rx: u32, ry: u32, rw: u32, rh: u32) -> RgbImage {
+    pixels_rect_to_rgb_scaled(
+        img.as_raw(),
+        img.width(),
+        img.height(),
+        CropRect {
+            x: rx,
+            y: ry,
+            w: rw,
+            h: rh,
+        },
+        false,
+        u32::MAX,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn bgra_rect_to_rgb(
+    bgra: &[u8],
+    img_w: u32,
+    img_h: u32,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+) -> RgbImage {
+    pixels_rect_to_rgb_scaled(
+        bgra,
+        img_w,
+        img_h,
+        CropRect {
+            x: rx,
+            y: ry,
+            w: rw,
+            h: rh,
+        },
+        true,
+        u32::MAX,
+    )
+}
+
+pub fn encode_rgb_to_jpeg_base64(rgb: RgbImage) -> Result<String, String> {
+    let mut out = Cursor::new(Vec::with_capacity(128 * 1024));
     let encoder = JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
-    resized
-        .write_with_encoder(encoder)
+    rgb.write_with_encoder(encoder)
         .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    drop(rgb);
     Ok(STANDARD.encode(out.into_inner()))
 }
 
 pub fn encode_rgba_to_jpeg_base64(img: RgbaImage) -> Result<String, String> {
-    let rgb = rgba_rect_to_rgb(&img, 0, 0, img.width(), img.height());
+    let w = img.width();
+    let h = img.height();
+    let rgb = pixels_rect_to_rgb_scaled(
+        img.as_raw(),
+        w,
+        h,
+        CropRect { x: 0, y: 0, w, h },
+        false,
+        MAX_SEND_WIDTH,
+    );
+    drop(img);
     encode_rgb_to_jpeg_base64(rgb)
 }
 
@@ -180,29 +366,54 @@ pub fn capture_full_active_monitor_base64() -> Result<String, String> {
     encode_rgba_to_jpeg_base64(img)
 }
 
-pub fn crop_pending_snip_to_base64(
-    pending: &PendingSnip,
+#[allow(clippy::too_many_arguments)]
+pub fn crop_bgra_to_rgb(
+    bgra: &[u8],
+    img_w: u32,
+    img_h: u32,
     x: f64,
     y: f64,
     width: f64,
     height: f64,
-    window_scale: Option<f64>,
-) -> Result<String, String> {
-    let scale = window_scale
-        .filter(|s| s.is_finite() && *s > 0.0)
-        .unwrap_or(pending.scale_factor);
-    let (cx, cy, cw, ch) = clamp_crop_rect(
-        x,
-        y,
-        width,
-        height,
-        scale,
-        pending.image.width(),
-        pending.image.height(),
-    )
-    .ok_or_else(|| "snip region too small (< 5px)".to_string())?;
+    scale: f64,
+) -> Result<RgbImage, String> {
+    let expected = (img_w as usize)
+        .checked_mul(img_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "snip dimensions overflow".to_string())?;
+    if bgra.len() < expected {
+        return Err("BGRA buffer smaller than image dimensions".into());
+    }
+    let (cx, cy, cw, ch) = clamp_crop_rect(x, y, width, height, scale, img_w, img_h)
+        .ok_or_else(|| "snip region too small (< 5px)".to_string())?;
+    Ok(pixels_rect_to_rgb_scaled(
+        bgra,
+        img_w,
+        img_h,
+        CropRect {
+            x: cx,
+            y: cy,
+            w: cw,
+            h: ch,
+        },
+        true,
+        MAX_SEND_WIDTH,
+    ))
+}
 
-    let rgb = rgba_rect_to_rgb(&pending.image, cx, cy, cw, ch);
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn crop_bgra_to_base64(
+    bgra: &[u8],
+    img_w: u32,
+    img_h: u32,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    scale: f64,
+) -> Result<String, String> {
+    let rgb = crop_bgra_to_rgb(bgra, img_w, img_h, x, y, width, height, scale)?;
     encode_rgb_to_jpeg_base64(rgb)
 }
 
@@ -287,5 +498,87 @@ mod tests {
         assert_eq!(sub.get_pixel(1, 0).0, [21, 50, 99]);
         assert_eq!(sub.get_pixel(0, 1).0, [12, 50, 99]);
         assert_eq!(sub.get_pixel(1, 1).0, [22, 50, 99]);
+    }
+
+    #[test]
+    fn bgra_rect_to_rgb_swaps_channels_and_matches_rgba_crop() {
+        let mut rgba = RgbaImage::new(4, 3);
+        let mut bgra = Vec::with_capacity(4 * 3 * 4);
+        for y in 0..3 {
+            for x in 0..4 {
+                let (r, g, b, a) = ((x * 20 + y * 5) as u8, (100 + y * 10) as u8, (200 - x * 15) as u8, 255u8);
+                rgba.put_pixel(x, y, Rgba([r, g, b, a]));
+                bgra.extend_from_slice(&[b, g, r, a]);
+            }
+        }
+        assert_eq!(
+            bgra_rect_to_rgb(&bgra, 4, 3, 0, 0, 4, 3),
+            rgba_rect_to_rgb(&rgba, 0, 0, 4, 3)
+        );
+        assert_eq!(
+            bgra_rect_to_rgb(&bgra, 4, 3, 1, 1, 2, 2),
+            rgba_rect_to_rgb(&rgba, 1, 1, 2, 2)
+        );
+    }
+
+    #[test]
+    fn crop_bgra_to_base64_rejects_micro_snip_and_encodes_valid_crop() {
+        let mut bgra = Vec::with_capacity(16 * 12 * 4);
+        for _ in 0..(16 * 12) {
+            // B=10, G=120, R=240, A=255
+            bgra.extend_from_slice(&[10, 120, 240, 255]);
+        }
+        assert!(crop_bgra_to_base64(&bgra, 16, 12, 2.0, 2.0, 4.0, 8.0, 1.0).is_err());
+
+        let b64 = crop_bgra_to_base64(&bgra, 16, 12, 2.0, 2.0, 8.0, 6.0, 1.0).unwrap();
+        let bytes = STANDARD.decode(b64).unwrap();
+        let decoded = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg)
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(decoded.dimensions(), (8, 6));
+        let px = decoded.get_pixel(4, 3).0;
+        assert!(px[0] > 210 && px[1] > 100 && px[1] < 140 && px[2] < 35, "unexpected RGB {px:?}");
+    }
+
+    #[test]
+    fn fused_downscale_preserves_colors_and_scales_4k_accurately() {
+        let rgba_4k = RgbaImage::from_pixel(3840, 2160, Rgba([30, 120, 210, 255]));
+        let t0 = std::time::Instant::now();
+        let b64_4k = encode_rgba_to_jpeg_base64(rgba_4k).unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("4K fused downscale+jpeg+b64 (debug): {elapsed_ms:.2} ms");
+        let decoded_4k = image::load_from_memory_with_format(
+            &STANDARD.decode(b64_4k).unwrap(),
+            ImageFormat::Jpeg,
+        )
+        .unwrap()
+        .to_rgb8();
+        assert_eq!(decoded_4k.dimensions(), (1600, 900));
+        let p = decoded_4k.get_pixel(800, 450).0;
+        assert!(
+            p[0].abs_diff(30) <= 10 && p[1].abs_diff(120) <= 10 && p[2].abs_diff(210) <= 10,
+            "unexpected 4K RGB {p:?}"
+        );
+
+        let mut bgra_wide = Vec::with_capacity(2000 * 1000 * 4);
+        for _ in 0..(2000 * 1000) {
+            bgra_wide.extend_from_slice(&[200, 90, 40, 255]);
+        }
+        let rgb_scaled = pixels_rect_to_rgb_scaled(
+            &bgra_wide,
+            2000,
+            1000,
+            CropRect {
+                x: 0,
+                y: 0,
+                w: 2000,
+                h: 1000,
+            },
+            true,
+            MAX_SEND_WIDTH,
+        );
+        assert_eq!(rgb_scaled.dimensions(), (1600, 800));
+        assert_eq!(rgb_scaled.get_pixel(0, 0).0, [40, 90, 200]);
+        assert_eq!(rgb_scaled.get_pixel(1599, 799).0, [40, 90, 200]);
     }
 }

@@ -15,6 +15,7 @@ pub struct UiState {
     pub reasoning_chars: usize,
     pub error: Option<String>,
     pub last_markdown: String,
+    pub key_read_failed_provider: Option<String>,
 }
 
 impl UiState {
@@ -67,6 +68,7 @@ pub struct SettingsOpenPayload {
     pub key_label: String,
     pub key_placeholder: String,
     pub api_key: String,
+    pub key_read_error: Option<String>,
     pub base_url: String,
     pub model: String,
     pub effort_options_html: String,
@@ -85,6 +87,7 @@ pub struct ProviderSelectionPayload {
     pub key_label: String,
     pub key_placeholder: String,
     pub api_key: String,
+    pub key_read_error: Option<String>,
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub effort_options_html: String,
@@ -299,7 +302,7 @@ pub fn render_shell_html(initial: &Settings) -> String {
       <path d="M5.5 8h5M8 5.5v5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" />
     </svg>
     <span data-tauri-drag-region class="app-title">Mark</span>
-    <button id="mode-btn" type="button" aria-pressed="false" aria-description="Switch between Stealth click-through and Interactive mode" class="mode-pill mode-stealth">
+    <button id="mode-btn" type="button" data-cmd="toggle_interactive_mode" aria-pressed="false" aria-description="Switch between Stealth click-through and Interactive mode" class="mode-pill mode-stealth">
       <span class="mode-dot" aria-hidden="true"></span>
       <span id="mode-label">Stealth</span>
     </button>
@@ -310,16 +313,16 @@ pub fn render_shell_html(initial: &Settings) -> String {
       <span class="pulse-dot" aria-hidden="true"></span>
       Live
     </span>
-    <button id="stop-btn" type="button" aria-label="Stop stream" class="icon-btn icon-btn-stop" hidden>
+    <button id="stop-btn" type="button" data-cmd="cancel_stream" data-clear="false" aria-label="Stop stream" class="icon-btn icon-btn-stop" hidden>
       <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>
     </button>
-    <button id="retry-btn" type="button" aria-label="Retry last capture" class="icon-btn" hidden>
+    <button id="retry-btn" type="button" data-cmd="retry_last_capture" aria-label="Retry last capture" class="icon-btn" hidden>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <polyline points="1 4 1 10 7 10"></polyline>
         <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path>
       </svg>
     </button>
-    <button id="copy-all-btn" type="button" aria-label="Copy answer as Markdown" class="icon-btn" hidden>
+    <button id="copy-all-btn" type="button" data-action="copy-all" aria-label="Copy answer as Markdown" class="icon-btn" hidden>
       <svg id="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
         <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
@@ -328,7 +331,7 @@ pub fn render_shell_html(initial: &Settings) -> String {
         <polyline points="20 6 9 17 4 12"></polyline>
       </svg>
     </button>
-    <button id="clear-btn" type="button" aria-label="Clear output" class="icon-btn" hidden>
+    <button id="clear-btn" type="button" data-action="clear" aria-label="Clear output" class="icon-btn" hidden>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <polyline points="3 6 5 6 21 6"></polyline>
         <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path>
@@ -337,7 +340,7 @@ pub fn render_shell_html(initial: &Settings) -> String {
         <path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"></path>
       </svg>
     </button>
-    <button id="settings-btn" type="button" aria-label="Open settings" aria-expanded="false" aria-controls="settings-panel" class="icon-btn">
+    <button id="settings-btn" type="button" data-action="toggle-settings" aria-label="Open settings" aria-expanded="false" aria-controls="settings-panel" class="icon-btn">
       <svg id="icon-gear" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="12" cy="12" r="3"></circle>
         <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.77 1 1.42 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
@@ -351,7 +354,7 @@ pub fn render_shell_html(initial: &Settings) -> String {
 </header>
 <div class="main-wrap">
   <main id="scroll-area" class="overlay-scroll app-main">
-    <form id="settings-panel" class="settings-form" aria-labelledby="settings-heading" hidden>
+    <form id="settings-panel" data-view="settings" class="settings-form" aria-labelledby="settings-heading" hidden>
       <div class="settings-head">
         <h1 id="settings-heading" class="settings-title" tabindex="-1">Settings</h1>
         <p class="settings-sub">Portable config · keys stored in Credential Manager</p>
@@ -366,7 +369,7 @@ pub fn render_shell_html(initial: &Settings) -> String {
           <label id="api-key-label" for="api-key">{key_label}</label>
           <div class="input-row">
             <input id="api-key" name="apiKey" type="password" placeholder="{key_placeholder}" aria-describedby="api-key-hint" autocomplete="off" spellcheck="false" autocapitalize="none" autocorrect="off" />
-            <button id="toggle-key" type="button" aria-label="Show API key" aria-pressed="false" class="eye-btn">
+            <button id="toggle-key" type="button" data-action="toggle-key" aria-label="Show API key" aria-pressed="false" class="eye-btn">
               <svg id="icon-eye" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
                 <circle cx="12" cy="12" r="3"></circle>
@@ -387,7 +390,7 @@ pub fn render_shell_html(initial: &Settings) -> String {
         <div class="field">
           <div class="label-row">
             <label for="model">Model <span class="req-mark" aria-hidden="true">*</span></label>
-            <button id="sync-efforts-btn" type="button" class="link-btn">Sync models</button>
+            <button id="sync-efforts-btn" type="button" data-action="sync-models" class="link-btn">Sync models</button>
           </div>
           <input id="model" name="model" type="text" list="model-list" required data-error="model-error" spellcheck="false" autocapitalize="none" autocorrect="off" />
           <datalist id="model-list"></datalist>
@@ -422,18 +425,18 @@ pub fn render_shell_html(initial: &Settings) -> String {
         <div class="disclosure-body">
           <div class="label-row disclosure-meta-row">
             <span class="field-hint">Focus a field and press keys · Backspace clears</span>
-            <button id="reset-hotkeys-btn" type="button" class="link-btn">Reset defaults</button>
+            <button id="reset-hotkeys-btn" type="button" data-action="reset-hotkeys" class="link-btn">Reset defaults</button>
           </div>
           <div id="hotkeys-grid" class="hotkeys-grid">{hotkey_fields}</div>
         </div>
       </details>
       <p id="settings-status" role="alert" class="status-msg" hidden></p>
       <div class="form-actions">
-        <button id="cancel-settings" type="button" class="btn-secondary">Cancel</button>
+        <button id="cancel-settings" type="button" data-action="close-settings" class="btn-secondary">Cancel</button>
         <button id="save-settings" type="submit" class="btn-primary">Save changes</button>
       </div>
     </form>
-    <div id="error-box" role="alert" class="error-box" hidden>
+    <div id="error-box" data-view="error" role="alert" class="error-box" hidden>
       <div class="error-head">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path>
@@ -444,19 +447,19 @@ pub fn render_shell_html(initial: &Settings) -> String {
       </div>
       <p id="error-text" class="error-text"></p>
       <div class="error-actions">
-        <button id="error-retry-btn" type="button" class="btn-secondary btn-sm" hidden>Retry</button>
-        <button id="error-settings-btn" type="button" class="btn-secondary btn-sm">Open Settings</button>
-        <button id="error-dismiss-btn" type="button" class="btn-ghost btn-sm">Dismiss</button>
+        <button id="error-retry-btn" type="button" data-cmd="retry_last_capture" class="btn-secondary btn-sm" hidden>Retry</button>
+        <button id="error-settings-btn" type="button" data-action="open-settings" class="btn-secondary btn-sm">Open Settings</button>
+        <button id="error-dismiss-btn" type="button" data-action="dismiss-error" class="btn-ghost btn-sm">Dismiss</button>
       </div>
     </div>
-    <div id="loading-state" class="loading-state" hidden>
+    <div id="loading-state" data-view="loading" class="loading-state" hidden>
       <progress class="loading-spinner" aria-label="Analyzing screenshot"></progress>
       <span class="loading-title">Analyzing screenshot…</span>
       <span id="loading-status" class="loading-sub tabular-nums" hidden></span>
       <span id="loading-model" class="loading-sub" hidden></span>
     </div>
-    <article id="output" class="markdown-body" aria-label="AI response" hidden></article>
-    <section id="empty-state" class="empty-state" aria-labelledby="empty-title">
+    <article id="output" data-view="output" class="markdown-body" aria-label="AI response" hidden></article>
+    <section id="empty-state" data-view="empty" class="empty-state" aria-labelledby="empty-title">
       <div class="empty-emblem" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
           <path d="M4 8V6a2 2 0 0 1 2-2h2"></path>
@@ -474,10 +477,10 @@ pub fn render_shell_html(initial: &Settings) -> String {
           <line x1="12" y1="16" x2="12.01" y2="16"></line>
         </svg>
         <span id="key-warning-text">No API key saved</span>
-        <button id="setup-key-btn" type="button" class="btn-inline-accent">Add key</button>
+        <button id="setup-key-btn" type="button" data-action="open-settings" class="btn-inline-accent">Add key</button>
       </div>
       <div class="quick-actions">
-        <button id="action-full" type="button" class="quick-card">
+        <button id="action-full" type="button" data-cmd="trigger_capture_full" class="quick-card">
           <span class="quick-card-head">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <rect x="2" y="3" width="20" height="14" rx="2"></rect>
@@ -486,9 +489,9 @@ pub fn render_shell_html(initial: &Settings) -> String {
             </svg>
             <span class="quick-card-title">Full Monitor</span>
           </span>
-          <kbd id="hint-full">{hk_full}</kbd>
+          <kbd id="hint-full" data-hk="captureFull">{hk_full}</kbd>
         </button>
-        <button id="action-snip" type="button" class="quick-card">
+        <button id="action-snip" type="button" data-cmd="trigger_capture_snip" class="quick-card">
           <span class="quick-card-head">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M6 2v14a2 2 0 0 0 2 2h14"></path>
@@ -496,13 +499,13 @@ pub fn render_shell_html(initial: &Settings) -> String {
             </svg>
             <span class="quick-card-title">Region Snip</span>
           </span>
-          <kbd id="hint-snip">{hk_snip}</kbd>
+          <kbd id="hint-snip" data-hk="captureSnip">{hk_snip}</kbd>
         </button>
       </div>
       <p id="empty-mode-hint" class="empty-sub">Press <kbd id="hint-mode">{hk_mode}</kbd> for Interactive mode to drag, copy, or open Settings.</p>
     </section>
   </main>
-  <button id="jump-bottom-btn" type="button" class="jump-bottom-btn" aria-label="Jump to latest output" hidden>
+  <button id="jump-bottom-btn" type="button" data-action="jump-bottom" class="jump-bottom-btn" aria-label="Jump to latest output" hidden>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <polyline points="6 9 12 15 18 9"></polyline>
     </svg>
@@ -510,12 +513,12 @@ pub fn render_shell_html(initial: &Settings) -> String {
   </button>
 </div>
 <footer class="app-footer">
-  <span class="foot-item"><kbd id="foot-full-key">{hk_full}</kbd><span class="foot-label">Full</span></span>
-  <span class="foot-item"><kbd id="foot-snip-key">{hk_snip}</kbd><span class="foot-label">Snip</span></span>
-  <span class="foot-item"><kbd id="foot-mode-key">{hk_mode}</kbd><span class="foot-label">Mode</span></span>
-  <span class="foot-item"><kbd id="foot-hide-key">{hk_hide}</kbd><span class="foot-label">Hide</span></span>
-  <span class="foot-item"><kbd id="foot-tray-key">{hk_tray}</kbd><span class="foot-label">Tray</span></span>
-  <span class="foot-item"><kbd id="foot-clear-key">{hk_clear}</kbd><span class="foot-label">Clear</span></span>
+  <span class="foot-item"><kbd id="foot-full-key" data-hk="captureFull">{hk_full}</kbd><span class="foot-label">Full</span></span>
+  <span class="foot-item"><kbd id="foot-snip-key" data-hk="captureSnip">{hk_snip}</kbd><span class="foot-label">Snip</span></span>
+  <span class="foot-item"><kbd id="foot-mode-key" data-hk="toggleMode">{hk_mode}</kbd><span class="foot-label">Mode</span></span>
+  <span class="foot-item"><kbd id="foot-hide-key" data-hk="toggleVisibility">{hk_hide}</kbd><span class="foot-label">Hide</span></span>
+  <span class="foot-item"><kbd id="foot-tray-key" data-hk="toggleTray">{hk_tray}</kbd><span class="foot-label">Tray</span></span>
+  <span class="foot-item"><kbd id="foot-clear-key" data-hk="cancelClear">{hk_clear}</kbd><span class="foot-label">Clear</span></span>
 </footer>"#,
         hotkey_count = settings::HOTKEY_SPECS.len(),
     )
@@ -616,6 +619,45 @@ mod tests {
         assert!(html.contains(r#"id="retry-btn""#));
         assert!(html.contains(r#"id="error-retry-btn""#));
         assert!(html.contains(r#"id="loading-status""#));
+        for v in ["settings", "error", "loading", "output", "empty"] {
+            assert!(html.contains(&format!(r#"data-view="{v}""#)), "missing data-view={v}");
+        }
+        for hk in [
+            "captureFull",
+            "captureSnip",
+            "toggleMode",
+            "toggleVisibility",
+            "toggleTray",
+            "cancelClear",
+        ] {
+            assert!(html.contains(&format!(r#"data-hk="{hk}""#)), "missing data-hk={hk}");
+        }
+        for cmd in [
+            "toggle_interactive_mode",
+            "cancel_stream",
+            "retry_last_capture",
+            "trigger_capture_full",
+            "trigger_capture_snip",
+        ] {
+            assert!(html.contains(&format!(r#"data-cmd="{cmd}""#)), "missing data-cmd={cmd}");
+        }
+        for action in [
+            "clear",
+            "copy-all",
+            "toggle-settings",
+            "open-settings",
+            "close-settings",
+            "dismiss-error",
+            "toggle-key",
+            "sync-models",
+            "reset-hotkeys",
+            "jump-bottom",
+        ] {
+            assert!(
+                html.contains(&format!(r#"data-action="{action}""#)),
+                "missing data-action={action}"
+            );
+        }
     }
 
     #[test]

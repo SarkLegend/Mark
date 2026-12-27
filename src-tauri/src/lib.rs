@@ -289,15 +289,26 @@ fn trigger_full_capture(app: &AppHandle) {
 }
 
 fn trigger_region_snip(app: &AppHandle) {
+    let gen = snip::begin_snip_session();
     let app_handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        if !snip::is_snip_session_current(gen) {
+            return;
+        }
         match capture::capture_active_monitor_raw() {
             Ok(pending) => {
-                if let Err(err) = snip::open_snip_overlay(app_handle.clone(), pending) {
+                if !snip::is_snip_session_current(gen) {
+                    return;
+                }
+                if let Err(err) = snip::open_snip_overlay(app_handle.clone(), pending, gen) {
                     set_ui_error(&app_handle, err);
                 }
             }
-            Err(err) => set_ui_error(&app_handle, err),
+            Err(err) => {
+                if snip::is_snip_session_current(gen) {
+                    set_ui_error(&app_handle, err);
+                }
+            }
         }
     });
 }
@@ -602,6 +613,24 @@ fn register_shortcuts_startup(app: &AppHandle, hotkeys: &HotkeyConfig) -> Option
     }
 }
 
+fn validate_sync_base_url(base_url: &str, quiet: bool) -> Result<&str, String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Err(if quiet {
+            String::new()
+        } else {
+            "Enter a Base URL (http:// or https://) before syncing models".into()
+        });
+    }
+    validate_external_url(trimmed).map_err(|err| {
+        if quiet {
+            String::new()
+        } else {
+            format!("Invalid Base URL: {err}")
+        }
+    })
+}
+
 async fn run_models_sync(
     app: &AppHandle,
     base_url: String,
@@ -613,27 +642,29 @@ async fn run_models_sync(
 ) -> ui::ModelsSyncPayload {
     let state = app.state::<AppState>();
     let my_gen = state.sync_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    let Ok(valid_url) = validate_external_url(&base_url) else {
-        if state.sync_gen.load(Ordering::SeqCst) == my_gen {
-            if let Ok(mut guard) = state.discovered_efforts.lock() {
-                guard.clear();
+    let valid_url = match validate_sync_base_url(&base_url, quiet) {
+        Ok(url) => url.to_string(),
+        Err(hint) => {
+            if state.sync_gen.load(Ordering::SeqCst) == my_gen {
+                if let Ok(mut guard) = state.discovered_efforts.lock() {
+                    guard.clear();
+                }
             }
+            let efforts = settings::resolve_effort_options(
+                &provider,
+                &model,
+                &preferred_effort,
+                &HashMap::new(),
+            );
+            return ui::ModelsSyncPayload {
+                stale: false,
+                datalist_html: String::new(),
+                effort_options_html: ui::render_effort_options_html(&efforts),
+                selected_effort: efforts.selected,
+                hint,
+            };
         }
-        let efforts = settings::resolve_effort_options(
-            &provider,
-            &model,
-            &preferred_effort,
-            &HashMap::new(),
-        );
-        return ui::ModelsSyncPayload {
-            stale: false,
-            datalist_html: String::new(),
-            effort_options_html: ui::render_effort_options_html(&efforts),
-            selected_effort: efforts.selected,
-            hint: String::new(),
-        };
     };
-    let valid_url = valid_url.to_string();
     let resolved_key = match api_key {
         Some(k) if !k.trim().is_empty() => k,
         _ => settings::get_api_key_for_provider(&provider).unwrap_or_default(),
@@ -760,11 +791,14 @@ fn ui_open_settings(
     if let Ok(mut guard) = state.discovered_efforts.lock() {
         guard.clear();
     }
+    let (api_key, key_read_error) = match settings::get_api_key_for_provider(&active_provider) {
+        Ok(k) => (k, None),
+        Err(err) => (String::new(), Some(err)),
+    };
     if let Ok(mut u) = state.ui.lock() {
         u.show_settings = true;
+        u.key_read_failed_provider = key_read_error.as_ref().map(|_| active_provider.clone());
     }
-
-    let api_key = settings::get_api_key_for_provider(&active_provider).unwrap_or_default();
     let resolved = settings::resolve_effort_options(
         &active_provider,
         &settings.model,
@@ -777,14 +811,16 @@ fn ui_open_settings(
     let opacity_pct = ui::format_opacity_pct(opacity);
     let hotkey_keys = settings::HOTKEY_SPECS.iter().map(|h| h.key).collect();
 
-    spawn_quiet_models_sync(
-        app.clone(),
-        settings.base_url.clone(),
-        active_provider.clone(),
-        settings.model.clone(),
-        settings.reasoning_effort.clone(),
-        (!api_key.trim().is_empty()).then(|| api_key.clone()),
-    );
+    if !settings.base_url.trim().is_empty() {
+        spawn_quiet_models_sync(
+            app.clone(),
+            settings.base_url.clone(),
+            active_provider.clone(),
+            settings.model.clone(),
+            settings.reasoning_effort.clone(),
+            (!api_key.trim().is_empty()).then(|| api_key.clone()),
+        );
+    }
 
     let active_hotkeys = state
         .active_hotkeys
@@ -798,6 +834,7 @@ fn ui_open_settings(
         key_label: spec.key_label.to_string(),
         key_placeholder: spec.key_placeholder.to_string(),
         api_key,
+        key_read_error,
         base_url: settings.base_url,
         model: settings.model,
         effort_options_html,
@@ -815,6 +852,7 @@ fn ui_close_settings(app: AppHandle, state: tauri::State<'_, AppState>) -> ui::U
     let _ = set_shortcuts_suspended(&app, false);
     if let Ok(mut u) = state.ui.lock() {
         u.show_settings = false;
+        u.key_read_failed_provider = None;
     }
     current_ui_snapshot(&app)
 }
@@ -835,45 +873,47 @@ fn ui_select_provider(
     current_model: String,
     current_base_url: String,
 ) -> ui::ProviderSelectionPayload {
-    let next_provider = settings::normalize_provider(&provider);
-    let spec = settings::provider_spec(&next_provider);
-    let (preset_url, preset_model) = if next_provider != "custom" {
-        (Some(spec.base_url.to_string()), Some(spec.model.to_string()))
-    } else {
-        (None, None)
-    };
-    let effective_url = preset_url.clone().unwrap_or(current_base_url);
-    let effective_model = preset_model.clone().unwrap_or(current_model);
+    let plan = settings::plan_provider_switch(&provider, &current_base_url, &current_model);
+    let spec = settings::provider_spec(&plan.provider);
 
     state.sync_gen.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut guard) = state.discovered_efforts.lock() {
         guard.clear();
     }
 
-    let api_key = settings::get_api_key_for_provider(&next_provider).unwrap_or_default();
+    let (api_key, key_read_error) = match settings::get_api_key_for_provider(&plan.provider) {
+        Ok(k) => (k, None),
+        Err(err) => (String::new(), Some(err)),
+    };
+    if let Ok(mut u) = state.ui.lock() {
+        u.key_read_failed_provider = key_read_error.as_ref().map(|_| plan.provider.clone());
+    }
     let resolved = settings::resolve_effort_options(
-        &next_provider,
-        &effective_model,
+        &plan.provider,
+        &plan.effective_model,
         settings::DEFAULT_REASONING_EFFORT,
         &HashMap::new(),
     );
 
-    spawn_quiet_models_sync(
-        app,
-        effective_url,
-        next_provider.clone(),
-        effective_model,
-        settings::DEFAULT_REASONING_EFFORT.to_string(),
-        (!api_key.trim().is_empty()).then(|| api_key.clone()),
-    );
+    if plan.should_sync {
+        spawn_quiet_models_sync(
+            app,
+            plan.effective_url,
+            plan.provider.clone(),
+            plan.effective_model,
+            settings::DEFAULT_REASONING_EFFORT.to_string(),
+            (!api_key.trim().is_empty()).then(|| api_key.clone()),
+        );
+    }
 
     ui::ProviderSelectionPayload {
-        provider: next_provider,
+        provider: plan.provider,
         key_label: spec.key_label.to_string(),
         key_placeholder: spec.key_placeholder.to_string(),
         api_key,
-        base_url: preset_url,
-        model: preset_model,
+        key_read_error,
+        base_url: plan.base_url,
+        model: plan.model,
         effort_options_html: ui::render_effort_options_html(&resolved),
         selected_effort: resolved.selected,
     }
@@ -919,6 +959,14 @@ fn validate_provider_base_url(provider: &str, base_url: &str) -> Result<(), Stri
     validate_external_url(trimmed).map(|_| ())
 }
 
+fn validate_provider_settings(provider: &str, base_url: &str, model: &str) -> Result<(), String> {
+    validate_provider_base_url(provider, base_url)?;
+    if settings::normalize_provider(provider) == "custom" && model.trim().is_empty() {
+        return Err("Model is required for Custom provider".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn ui_save_settings(
     app: AppHandle,
@@ -926,7 +974,9 @@ fn ui_save_settings(
     settings: Settings,
     api_key: Option<String>,
 ) -> ui::SaveSettingsOutcome {
-    if let Err(err) = validate_provider_base_url(&settings.provider, &settings.base_url) {
+    if let Err(err) =
+        validate_provider_settings(&settings.provider, &settings.base_url, &settings.model)
+    {
         let _ = set_shortcuts_suspended(&app, false);
         return ui::SaveSettingsOutcome {
             ok: false,
@@ -987,26 +1037,42 @@ fn ui_save_settings(
         }
     };
 
-    if let Some(ref key) = api_key {
-        if let Err(err) = settings::save_api_key_for_provider(&saved.provider, key) {
-            let _ = settings::save_settings_disk(&old);
-            if hotkeys_changed {
-                let _ = register_shortcuts_startup(&app, &old_active);
-            }
-            return ui::SaveSettingsOutcome {
-                ok: false,
-                state: None,
-                open_hotkeys: false,
-                error: Some(err),
-            };
+    let read_failed = state
+        .ui
+        .lock()
+        .ok()
+        .and_then(|u| {
+            u.key_read_failed_provider
+                .as_deref()
+                .map(|p| p == saved.provider)
+        })
+        .unwrap_or(false);
+    let key_action = settings::plan_api_key_update(api_key.as_deref(), read_failed);
+    let keyring_res = match key_action {
+        settings::ApiKeyAction::Keep => Ok(()),
+        settings::ApiKeyAction::Set(key) => settings::save_api_key_for_provider(&saved.provider, key),
+        settings::ApiKeyAction::Delete => settings::save_api_key_for_provider(&saved.provider, ""),
+    };
+    if let Err(err) = keyring_res {
+        let _ = settings::save_settings_disk(&old);
+        if hotkeys_changed {
+            let _ = register_shortcuts_startup(&app, &old_active);
         }
+        return ui::SaveSettingsOutcome {
+            ok: false,
+            state: None,
+            open_hotkeys: false,
+            error: Some(err),
+        };
     }
 
-    let has_key = match api_key {
-        Some(key) => !key.trim().is_empty(),
-        None => settings::get_api_key_for_provider(&saved.provider)
-            .map(|k| !k.trim().is_empty())
-            .unwrap_or(false),
+    let has_key = match key_action {
+        settings::ApiKeyAction::Set(_) => true,
+        settings::ApiKeyAction::Delete => false,
+        settings::ApiKeyAction::Keep => match settings::get_api_key_for_provider(&saved.provider) {
+            Ok(k) => !k.trim().is_empty(),
+            Err(_) => saved.provider == old.provider && state.has_api_key.load(Ordering::SeqCst),
+        },
     };
     state.has_api_key.store(has_key, Ordering::SeqCst);
 
@@ -1016,6 +1082,7 @@ fn ui_save_settings(
     if let Ok(mut u) = state.ui.lock() {
         u.show_settings = false;
         u.error = None;
+        u.key_read_failed_provider = None;
     }
     let snap = current_ui_snapshot(&app);
     let _ = app.emit("ui-state", &snap);
@@ -1090,14 +1157,45 @@ fn toggle_interactive_mode(app: AppHandle) -> Result<String, String> {
 
 pub fn validate_external_url(raw: &str) -> Result<&str, String> {
     let trimmed = raw.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+    let Some((scheme, after_scheme)) = trimmed.split_once("://") else {
+        return Err("only http:// and https:// URLs are allowed".into());
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
         return Err("only http:// and https:// URLs are allowed".into());
     }
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("URL contains invalid characters".into());
     }
-    let after_scheme = trimmed.split_once("://").map(|(_, rest)| rest).unwrap_or("");
-    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+    let authority = after_scheme
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((inside, rest)) = after_open.split_once(']') else {
+            return Err("URL missing host".into());
+        };
+        if inside.is_empty() {
+            return Err("URL missing host".into());
+        }
+        if !rest.is_empty()
+            && !rest
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok())
+        {
+            return Err("URL has invalid port".into());
+        }
+    } else if let Some((host, port)) = host_port.split_once(':') {
+        if host.is_empty() {
+            return Err("URL missing host".into());
+        }
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return Err("URL has invalid port".into());
+        }
+    } else if host_port.is_empty() {
         return Err("URL missing host".into());
     }
     Ok(trimmed)
@@ -1302,15 +1400,63 @@ mod tests {
             "https://example.com/path?a=1"
         );
         assert_eq!(
+            validate_external_url("HTTPS://Example.COM/v1").unwrap(),
+            "HTTPS://Example.COM/v1"
+        );
+        assert_eq!(
+            validate_external_url("Http://localhost:11434/v1").unwrap(),
+            "Http://localhost:11434/v1"
+        );
+        assert_eq!(
+            validate_external_url("http://[::1]:8080/v1").unwrap(),
+            "http://[::1]:8080/v1"
+        );
+        assert_eq!(
             validate_external_url("http://localhost:8080").unwrap(),
             "http://localhost:8080"
         );
-        assert!(validate_external_url("javascript:alert(1)").is_err());
-        assert!(validate_external_url("file:///C:/Windows/System32").is_err());
-        assert!(validate_external_url("https://example.com/bad space").is_err());
-        assert!(validate_external_url("https://example.com/\nline").is_err());
-        assert!(validate_external_url("https://").is_err());
-        assert!(validate_external_url("https:///only-path").is_err());
+        for bad in [
+            "javascript:alert(1)",
+            "file:///C:/Windows/System32",
+            "https://example.com/bad space",
+            "https://example.com/\nline",
+            "https://",
+            "https:///only-path",
+            "https://?a=1",
+            "https://#x",
+            "https://:8080",
+            "https://:8080/v1",
+            "https://user@",
+            "https://user@:8080",
+            "https://[]",
+            "https://example.com:abc",
+            "https://example.com:99999",
+            "https://\\bad",
+        ] {
+            assert!(
+                validate_external_url(bad).is_err(),
+                "expected invalid URL '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_sync_base_url_returns_hint_only_when_not_quiet() {
+        assert!(validate_sync_base_url("", false)
+            .unwrap_err()
+            .contains("Enter a Base URL"));
+        assert_eq!(validate_sync_base_url("   ", true).unwrap_err(), "");
+        assert!(validate_sync_base_url("ftp://bad/v1", false)
+            .unwrap_err()
+            .contains("Invalid Base URL"));
+        assert_eq!(validate_sync_base_url("https://?a=1", true).unwrap_err(), "");
+        assert!(validate_sync_base_url("https://:8080", false)
+            .unwrap_err()
+            .contains("Invalid Base URL"));
+        assert_eq!(
+            validate_sync_base_url(" HTTPS://Example.COM/v1 ", false).unwrap(),
+            "HTTPS://Example.COM/v1"
+        );
     }
 
     #[test]
@@ -1333,6 +1479,22 @@ mod tests {
                 validate_provider_base_url(provider, url).is_ok(),
                 "expected ok for ({provider}, '{url}')"
             );
+        }
+    }
+
+    #[test]
+    fn validate_provider_settings_rejects_blank_custom_model() {
+        for (provider, model) in [("custom", ""), ("custom", "   "), (" CUSTOM ", "\t\n")] {
+            let err =
+                validate_provider_settings(provider, "https://my.local/v1", model).unwrap_err();
+            assert!(!ui::is_hotkey_error(&err));
+            assert!(err.contains("Model"), "unexpected error: {err}");
+        }
+        assert!(
+            validate_provider_settings("custom", "https://my.local/v1", "local-vlm").is_ok()
+        );
+        for provider in ["hexide", "eide", "coarena"] {
+            assert!(validate_provider_settings(provider, "", "").is_ok());
         }
     }
 

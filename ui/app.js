@@ -53,7 +53,9 @@
   let loadingStatusBase = "";
   let loadingStartedAt = null;
   let loadingTimer = 0;
+  const DEFAULT_API_KEY_HINT = "Stored only in Windows Credential Manager for this provider.";
   let hotkeyKeys = [];
+  let apiKeyDirty = false;
   let refs = null;
   const copyTimers = new WeakMap();
   const katexCache = new Map();
@@ -180,12 +182,11 @@
 
   function setActiveView(view) {
     currentView = view;
+    shell.dataset.view = view;
     const inSettings = view === "settings";
-    refs.settingsPanel.hidden = !inSettings;
-    refs.errorBox.hidden = view !== "error";
-    refs.loadingState.hidden = view !== "loading";
-    refs.outputEl.hidden = view !== "output";
-    refs.emptyState.hidden = view !== "empty";
+    for (const el of refs.views) {
+      el.hidden = el.dataset.view !== view;
+    }
     setSvgHidden(refs.iconGear, inSettings);
     setSvgHidden(refs.iconClose, !inSettings);
     refs.settingsBtn.setAttribute("aria-expanded", String(inSettings));
@@ -234,14 +235,9 @@
 
     const hk = s.hotkeys;
     if (hk) {
-      document.getElementById("hint-full").textContent = hk.captureFull;
-      document.getElementById("hint-snip").textContent = hk.captureSnip;
-      document.getElementById("foot-full-key").textContent = hk.captureFull;
-      document.getElementById("foot-snip-key").textContent = hk.captureSnip;
-      document.getElementById("foot-mode-key").textContent = hk.toggleMode;
-      document.getElementById("foot-hide-key").textContent = hk.toggleVisibility;
-      document.getElementById("foot-tray-key").textContent = hk.toggleTray;
-      document.getElementById("foot-clear-key").textContent = hk.cancelClear;
+      for (const el of refs.hkNodes) {
+        el.textContent = hk[el.dataset.hk] || "";
+      }
     }
 
     if (s.view !== "settings") {
@@ -271,6 +267,7 @@
         let html = katexCache.get(key);
         if (html === undefined) {
           html = window.katex.renderToString(tex, { displayMode, throwOnError: false });
+          if (katexCache.size >= 256) katexCache.clear();
           katexCache.set(key, html);
         }
         el.innerHTML = html;
@@ -298,7 +295,7 @@
     pendingHtml = null;
     hasOutput = html.length > 0;
     safeSetHtml(refs.outputEl, html);
-    renderMath(refs.outputEl);
+    if (html.includes("data-tex=")) renderMath(refs.outputEl);
     if (hasOutput && currentView !== "settings") {
       setActiveView("output");
       refs.copyAllBtn.hidden = false;
@@ -348,6 +345,12 @@
     }
   }
 
+  function syncApiKeyHint(err) {
+    refs.apiKeyHint.textContent = err
+      ? "Could not read saved key from Credential Manager — leave blank to keep existing key."
+      : DEFAULT_API_KEY_HINT;
+  }
+
   async function openSettings() {
     resetApiKeyMask();
     const res = await invoke("ui_open_settings");
@@ -356,6 +359,8 @@
     refs.apiKeyLabel.textContent = res.keyLabel;
     refs.apiKeyInput.placeholder = res.keyPlaceholder;
     refs.apiKeyInput.value = res.apiKey || "";
+    apiKeyDirty = false;
+    syncApiKeyHint(res.keyReadError);
     refs.baseUrlInput.value = res.baseUrl;
     refs.modelInput.value = res.model;
     refs.effortSelect.innerHTML = res.effortOptionsHtml;
@@ -383,55 +388,13 @@
     if (returnFocus) refs.settingsBtn.focus();
   }
 
-  function wireDomEvents() {
-    if ("commandForElement" in HTMLButtonElement.prototype) {
-      document.addEventListener("command", (e) => {
-        if (e.command === "--copy" && e.source && e.target) void copyCode(e.source, e.target);
-      }, true);
-    } else {
-      document.addEventListener("click", (e) => {
-        if (e.defaultPrevented) return;
-        const btn = e.target.closest('button[command="--copy"]');
-        const target = btn ? document.getElementById(btn.getAttribute("commandfor") || "") : null;
-        if (target) void copyCode(btn, target);
-      });
-    }
-
-    refs.outputEl.addEventListener("click", (e) => {
-      const link = e.target.closest("a[href]");
-      if (!link) return;
-      e.preventDefault();
-      const href = link.getAttribute("href") || "";
-      if (href && href !== "#") void invoke("open_external_url", { url: href }).catch(() => {});
-    });
-
-    refs.scrollArea.addEventListener("scroll", () => {
-      const dist = refs.scrollArea.scrollHeight - refs.scrollArea.scrollTop - refs.scrollArea.clientHeight;
-      const nextPinned = dist <= 40;
-      if (nextPinned !== pinned) {
-        pinned = nextPinned;
-        syncJumpButton();
-      }
-    }, { passive: true });
-
-    refs.jumpBottomBtn.addEventListener("click", () => {
-      pinned = true;
-      refs.scrollArea.scrollTo({
-        top: refs.scrollArea.scrollHeight,
-        behavior: reducedMotionQuery.matches ? "auto" : "smooth",
-      });
-      syncJumpButton();
-    });
-
-    refs.modeBtn.addEventListener("click", () => void invoke("toggle_interactive_mode").catch(() => {}));
-    refs.stopBtn.addEventListener("click", () => void invoke("cancel_stream", { clear: false }).catch(() => {}));
-    refs.clearBtn.addEventListener("click", () => {
+  const ACTIONS = {
+    clear() {
       void invoke("cancel_stream", { clear: true }).catch(() => {});
       clearOutputDom();
       announce("Output cleared");
-    });
-
-    refs.copyAllBtn.addEventListener("click", async () => {
+    },
+    async "copy-all"() {
       window.clearTimeout(copyAllTimer);
       refs.copyAllBtn.removeAttribute("data-copied");
       refs.copyAllBtn.removeAttribute("data-failed");
@@ -454,17 +417,107 @@
         setSvgHidden(refs.iconCheck, true);
         refs.copyAllBtn.setAttribute("aria-label", "Copy answer as Markdown");
       }, 2000);
+    },
+    "toggle-settings": () => (currentView === "settings" ? void closeSettings(true) : void openSettings()),
+    "open-settings": () => void openSettings(),
+    "close-settings": () => void closeSettings(true),
+    "dismiss-error": async () => applyState(await invoke("ui_dismiss_error")),
+    "toggle-key"() {
+      const reveal = refs.apiKeyInput.type === "password";
+      refs.apiKeyInput.type = reveal ? "text" : "password";
+      setSvgHidden(refs.iconEye, reveal);
+      setSvgHidden(refs.iconEyeOff, !reveal);
+      refs.toggleKeyBtn.setAttribute("aria-pressed", String(reveal));
+      refs.toggleKeyBtn.setAttribute("aria-label", reveal ? "Hide API key" : "Show API key");
+    },
+    async "sync-models"() {
+      activeSyncs += 1;
+      refs.syncEffortsBtn.disabled = true;
+      refs.syncEffortsBtn.textContent = "Syncing…";
+      try {
+        applyModelsPayload(await invoke("ui_sync_models", {
+          baseUrl: refs.baseUrlInput.value,
+          provider: refs.providerSelect.value,
+          model: refs.modelInput.value.trim(),
+          preferredEffort: refs.effortSelect.value,
+          apiKey: refs.apiKeyInput.value.trim() || null,
+        }));
+      } catch (err) {
+        refs.effortHint.textContent = String(err);
+        refs.effortHint.hidden = false;
+      } finally {
+        activeSyncs -= 1;
+        if (activeSyncs === 0) {
+          refs.syncEffortsBtn.disabled = false;
+          refs.syncEffortsBtn.textContent = "Sync models";
+        }
+      }
+    },
+    async "reset-hotkeys"() {
+      try {
+        const defaults = await invoke("default_hotkeys");
+        for (const key of hotkeyKeys) {
+          const input = document.getElementById(`hk-${key}`);
+          if (input && defaults[key]) input.value = defaults[key];
+        }
+        announce("Hotkeys reset to defaults");
+      } catch {
+        // ignore
+      }
+    },
+    "jump-bottom"() {
+      pinned = true;
+      refs.scrollArea.scrollTo({
+        top: refs.scrollArea.scrollHeight,
+        behavior: reducedMotionQuery.matches ? "auto" : "smooth",
+      });
+      syncJumpButton();
+    },
+  };
+
+  function wireDomEvents() {
+    const hasCommandFor = "commandForElement" in HTMLButtonElement.prototype;
+    if (hasCommandFor) {
+      document.addEventListener("command", (e) => {
+        if (e.command === "--copy" && e.source && e.target) void copyCode(e.source, e.target);
+      }, true);
+    }
+
+    shell.addEventListener("click", (e) => {
+      if (e.defaultPrevented) return;
+      const link = e.target.closest("#output a[href]");
+      if (link) {
+        e.preventDefault();
+        const href = link.getAttribute("href") || "";
+        if (href && href !== "#") void invoke("open_external_url", { url: href }).catch(() => {});
+        return;
+      }
+      if (!hasCommandFor) {
+        const copyBtn = e.target.closest('button[command="--copy"]');
+        if (copyBtn) {
+          const target = document.getElementById(copyBtn.getAttribute("commandfor") || "");
+          if (target) void copyCode(copyBtn, target);
+          return;
+        }
+      }
+      const btn = e.target.closest("button[data-cmd], button[data-action]");
+      if (!btn || btn.disabled) return;
+      if (btn.dataset.cmd) {
+        const args = btn.dataset.clear !== undefined ? { clear: btn.dataset.clear === "true" } : undefined;
+        void invoke(btn.dataset.cmd, args).catch(() => {});
+        return;
+      }
+      ACTIONS[btn.dataset.action]?.();
     });
 
-    refs.errorRetryBtn.addEventListener("click", () => void invoke("retry_last_capture").catch(() => {}));
-    refs.errorSettingsBtn.addEventListener("click", () => void openSettings());
-    refs.retryBtn.addEventListener("click", () => void invoke("retry_last_capture").catch(() => {}));
-    refs.errorDismissBtn.addEventListener("click", async () => applyState(await invoke("ui_dismiss_error")));
-    refs.setupKeyBtn.addEventListener("click", () => void openSettings());
-    refs.actionFullBtn.addEventListener("click", () => void invoke("trigger_capture_full").catch(() => {}));
-    refs.actionSnipBtn.addEventListener("click", () => void invoke("trigger_capture_snip").catch(() => {}));
-    refs.settingsBtn.addEventListener("click", () => (currentView === "settings" ? void closeSettings(true) : void openSettings()));
-    refs.cancelSettingsBtn.addEventListener("click", () => void closeSettings(true));
+    refs.scrollArea.addEventListener("scroll", () => {
+      const dist = refs.scrollArea.scrollHeight - refs.scrollArea.scrollTop - refs.scrollArea.clientHeight;
+      const nextPinned = dist <= 40;
+      if (nextPinned !== pinned) {
+        pinned = nextPinned;
+        syncJumpButton();
+      }
+    }, { passive: true });
 
     document.addEventListener("keydown", (e) => {
       if (e.defaultPrevented || currentView !== "settings" || e.key !== "Escape") return;
@@ -477,15 +530,6 @@
       void closeSettings(true);
     });
 
-    refs.toggleKeyBtn.addEventListener("click", () => {
-      const reveal = refs.apiKeyInput.type === "password";
-      refs.apiKeyInput.type = reveal ? "text" : "password";
-      setSvgHidden(refs.iconEye, reveal);
-      setSvgHidden(refs.iconEyeOff, !reveal);
-      refs.toggleKeyBtn.setAttribute("aria-pressed", String(reveal));
-      refs.toggleKeyBtn.setAttribute("aria-label", reveal ? "Hide API key" : "Show API key");
-    });
-
     refs.providerSelect.addEventListener("change", async () => {
       const res = await invoke("ui_select_provider", {
         provider: refs.providerSelect.value,
@@ -495,6 +539,8 @@
       refs.apiKeyLabel.textContent = res.keyLabel;
       refs.apiKeyInput.placeholder = res.keyPlaceholder;
       refs.apiKeyInput.value = res.apiKey || "";
+      apiKeyDirty = false;
+      syncApiKeyHint(res.keyReadError);
       if (res.baseUrl !== null) {
         refs.baseUrlInput.value = res.baseUrl;
         syncAria(refs.baseUrlInput);
@@ -523,44 +569,10 @@
       }).catch(() => {});
     });
 
-    refs.syncEffortsBtn.addEventListener("click", async () => {
-      activeSyncs += 1;
-      refs.syncEffortsBtn.disabled = true;
-      refs.syncEffortsBtn.textContent = "Syncing…";
-      try {
-        applyModelsPayload(await invoke("ui_sync_models", {
-          baseUrl: refs.baseUrlInput.value,
-          provider: refs.providerSelect.value,
-          model: refs.modelInput.value.trim(),
-          preferredEffort: refs.effortSelect.value,
-          apiKey: refs.apiKeyInput.value.trim() || null,
-        }));
-      } catch (err) {
-        refs.effortHint.textContent = String(err);
-        refs.effortHint.hidden = false;
-      } finally {
-        activeSyncs -= 1;
-        if (activeSyncs === 0) {
-          refs.syncEffortsBtn.disabled = false;
-          refs.syncEffortsBtn.textContent = "Sync models";
-        }
-      }
-    });
-
-    refs.resetHotkeysBtn.addEventListener("click", async () => {
-      try {
-        const defaults = await invoke("default_hotkeys");
-        for (const key of hotkeyKeys) {
-          const input = document.getElementById(`hk-${key}`);
-          if (input && defaults[key]) input.value = defaults[key];
-        }
-        announce("Hotkeys reset to defaults");
-      } catch {
-        // ignore
-      }
-    });
-
     refs.opacitySlider.addEventListener("input", () => syncOpacitySlider(refs.opacitySlider.value));
+    refs.apiKeyInput.addEventListener("input", () => {
+      apiKeyDirty = true;
+    });
 
     refs.settingsPanel.addEventListener("focusin", (e) => {
       if (e.target.matches?.('input[id^="hk-"]')) {
@@ -629,7 +641,7 @@
             opacity: Number(refs.opacitySlider.value),
             hotkeys,
           },
-          apiKey: refs.apiKeyInput.value,
+          apiKey: apiKeyDirty ? refs.apiKeyInput.value : null,
         });
         if (res.ok && res.state) {
           resetApiKeyMask();
@@ -653,6 +665,8 @@
   function cacheRefs() {
     const id = (x) => document.getElementById(x);
     refs = {
+      views: [...shell.querySelectorAll("[data-view]")],
+      hkNodes: [...shell.querySelectorAll("[data-hk]")],
       announcer: id("sr-announcer"),
       modeBtn: id("mode-btn"),
       modeLabel: id("mode-label"),
@@ -670,25 +684,18 @@
       scrollArea: id("scroll-area"),
       jumpBottomBtn: id("jump-bottom-btn"),
       settingsPanel: id("settings-panel"),
-      errorBox: id("error-box"),
       errorText: id("error-text"),
       errorRetryBtn: id("error-retry-btn"),
-      errorSettingsBtn: id("error-settings-btn"),
-      errorDismissBtn: id("error-dismiss-btn"),
-      loadingState: id("loading-state"),
       loadingStatus: id("loading-status"),
       loadingModel: id("loading-model"),
       outputEl: id("output"),
-      emptyState: id("empty-state"),
       keyWarning: id("key-warning"),
       keyWarningText: id("key-warning-text"),
-      setupKeyBtn: id("setup-key-btn"),
-      actionFullBtn: id("action-full"),
-      actionSnipBtn: id("action-snip"),
       emptyModeHint: id("empty-mode-hint"),
       providerSelect: id("provider"),
       apiKeyLabel: id("api-key-label"),
       apiKeyInput: id("api-key"),
+      apiKeyHint: id("api-key-hint"),
       toggleKeyBtn: id("toggle-key"),
       iconEye: id("icon-eye"),
       iconEyeOff: id("icon-eye-off"),
@@ -702,9 +709,7 @@
       opacitySlider: id("opacity-slider"),
       opacityValue: id("opacity-value"),
       hotkeysDetails: id("hotkeys-details"),
-      resetHotkeysBtn: id("reset-hotkeys-btn"),
       settingsStatus: id("settings-status"),
-      cancelSettingsBtn: id("cancel-settings"),
       saveSettingsBtn: id("save-settings"),
     };
   }

@@ -253,13 +253,14 @@ fn highlight_lines_into(
 ) -> usize {
     let ss = syntax_set();
     let highlighter = Highlighter::new(theme());
+    let mut ranges = Vec::new();
     let mut count = 0usize;
     for line in LinesWithEndings::from(text) {
         count += 1;
         match parse_state.parse_line(line, ss) {
             Ok(ops) => {
-                let ranges: Vec<_> =
-                    HighlightIterator::new(highlight_state, &ops[..], line, &highlighter).collect();
+                ranges.clear();
+                ranges.extend(HighlightIterator::new(highlight_state, &ops[..], line, &highlighter));
                 let before = out.len();
                 if append_highlighted_html_for_styled_line(&ranges[..], IncludeBackground::No, out)
                     .is_err()
@@ -284,28 +285,52 @@ fn highlight_code_inner(token: &str, code: &str) -> String {
 }
 
 fn wrap_code_block(token: &str, block_idx: usize, highlighted: &str) -> String {
-    let code_id = format!("code-{block_idx}");
-    let clean_lang = escape_html(token);
-    let lang_display = if clean_lang.is_empty() {
-        "text"
-    } else {
-        clean_lang.as_str()
-    };
-    let (pre_label, btn_label) = if clean_lang.is_empty() {
-        (
-            format!("Code block {block_idx}"),
-            format!("Copy code block {block_idx}"),
-        )
-    } else {
-        (
-            format!("{clean_lang} code block {block_idx}"),
-            format!("Copy {clean_lang} code block {block_idx}"),
-        )
-    };
+    use std::fmt::Write as _;
 
-    format!(
-        r#"<div class="code-block"><div class="code-header"><span class="code-lang">{lang_display}</span><div class="code-actions"><button type="button" class="copy-btn" command="--copy" commandfor="{code_id}" aria-label="{btn_label}">Copy</button></div></div><pre class="overlay-scroll" tabindex="0" role="region" aria-label="{pre_label}"><code id="{code_id}">{highlighted}</code></pre></div>"#
-    )
+    let mut out = String::with_capacity(highlighted.len() + 260);
+    out.push_str(r#"<div class="code-block"><div class="code-header"><span class="code-lang">"#);
+    if token.is_empty() {
+        out.push_str("text");
+    } else {
+        push_escaped_html(&mut out, token);
+    }
+    out.push_str(r#"</span><div class="code-actions"><button type="button" class="copy-btn" command="--copy" commandfor="code-"#);
+    let _ = write!(out, "{block_idx}");
+    out.push_str(r#"" aria-label="Copy "#);
+    if !token.is_empty() {
+        push_escaped_html(&mut out, token);
+        out.push(' ');
+    }
+    let _ = write!(
+        out,
+        r#"code block {block_idx}">Copy</button></div></div><pre class="overlay-scroll" tabindex="0" role="region" aria-label=""#
+    );
+    if token.is_empty() {
+        let _ = write!(out, "Code block {block_idx}");
+    } else {
+        push_escaped_html(&mut out, token);
+        let _ = write!(out, " code block {block_idx}");
+    }
+    let _ = write!(out, r#""><code id="code-{block_idx}">"#);
+    out.push_str(highlighted);
+    out.push_str("</code></pre></div>");
+    out
+}
+
+fn inject_th_scope_col(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() + 64);
+    let mut rest = html;
+    while let Some(idx) = rest.find("<th") {
+        let after_idx = idx + 3;
+        out.push_str(&rest[..after_idx]);
+        let tail = &rest[after_idx..];
+        if tail.starts_with('>') || tail.starts_with(r#" style=""#) {
+            out.push_str(r#" scope="col""#);
+        }
+        rest = tail;
+    }
+    out.push_str(rest);
+    out
 }
 
 fn highlight_code_block(
@@ -450,10 +475,12 @@ fn render_markdown_impl(input: &str, mut cache: Option<&mut HighlightCache>) -> 
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_MATH;
-    let has_unclosed_tail = cache.is_some() && open_code_fence(&normalized).is_some();
+    let has_unclosed_tail = cache.is_some()
+        && (normalized.contains("```") || normalized.contains("~~~"))
+        && open_code_fence(&normalized).is_some();
     let mut parser = Parser::new_ext(&normalized, options).peekable();
 
-    let mut events = Vec::new();
+    let mut events = Vec::with_capacity(64);
     let mut in_code_block = false;
     let mut has_table = false;
     let mut code_lang = String::new();
@@ -564,9 +591,7 @@ fn render_markdown_impl(input: &str, mut cache: Option<&mut HighlightCache>) -> 
     let mut html_out = String::with_capacity(input.len() * 2);
     push_html(&mut html_out, events.into_iter());
     if has_table {
-        html_out = html_out
-            .replace("<th>", r#"<th scope="col">"#)
-            .replace("<th style=\"", r#"<th scope="col" style=""#);
+        html_out = inject_th_scope_col(&html_out);
     }
     html_out
 }

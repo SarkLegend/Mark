@@ -9,6 +9,9 @@ use tauri::{AppHandle, Manager};
 static MODELS_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 static STREAM_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 const EMPTY_RESPONSE_ERR: &str = "Model returned an empty answer. It may not accept images, or it spent its whole budget on reasoning. Try another model or a lower Reasoning Effort.";
+pub(crate) const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+const LINE_OVERFLOW_ERR: &str = "Stream line exceeded 1 MiB safety limit";
 const RENDER_MIN: Duration = Duration::from_millis(40);
 const RENDER_MAX: Duration = Duration::from_millis(250);
 
@@ -47,38 +50,126 @@ pub enum SseEvent {
 #[derive(Default)]
 pub struct SseByteParser {
     buf: Vec<u8>,
+    raw_fallback: Vec<u8>,
+    saw_sse: bool,
+    fallback_overflowed: bool,
+    overflowed: bool,
+}
+
+fn strip_cr(raw: &[u8]) -> &[u8] {
+    raw.strip_suffix(b"\r").unwrap_or(raw)
+}
+
+fn handle_sse_line_parts(
+    raw: &[u8],
+    saw_sse: &mut bool,
+    raw_fallback: &mut Vec<u8>,
+    fallback_overflowed: &mut bool,
+    events: &mut Vec<SseEvent>,
+) {
+    if raw.is_empty() || raw.starts_with(b":") {
+        return;
+    }
+    if let Some(after_data) = raw.strip_prefix(b"data:") {
+        *saw_sse = true;
+        if !raw_fallback.is_empty() {
+            raw_fallback.clear();
+            raw_fallback.shrink_to_fit();
+        }
+        if let Some(ev) = parse_sse_data(after_data) {
+            events.push(ev);
+        }
+    } else if !*saw_sse && !*fallback_overflowed {
+        let needed = raw_fallback.len().saturating_add(raw.len()).saturating_add(1);
+        if needed > MAX_SSE_LINE_BYTES {
+            *fallback_overflowed = true;
+            raw_fallback.clear();
+            raw_fallback.shrink_to_fit();
+        } else {
+            if !raw_fallback.is_empty() {
+                raw_fallback.push(b'\n');
+            }
+            raw_fallback.extend_from_slice(raw);
+        }
+    }
 }
 
 impl SseByteParser {
+    fn fail_overflow(&mut self, events: &mut Vec<SseEvent>) {
+        self.buf.clear();
+        self.buf.shrink_to_fit();
+        self.raw_fallback.clear();
+        self.raw_fallback.shrink_to_fit();
+        self.overflowed = true;
+        events.push(SseEvent::Error(LINE_OVERFLOW_ERR.into()));
+    }
+
     pub fn push(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
-        self.buf.extend_from_slice(bytes);
-        let mut events = Vec::new();
-        let mut start = 0;
-        while let Some(rel) = self.buf[start..].iter().position(|&b| b == b'\n') {
-            let mut end = start + rel;
-            if end > start && self.buf[end - 1] == b'\r' {
-                end -= 1;
-            }
-            if let Some(ev) = parse_sse_line(&self.buf[start..end]) {
-                events.push(ev);
-            }
-            start = start + rel + 1;
+        if self.overflowed {
+            return Vec::new();
         }
-        if start > 0 {
-            self.buf.drain(..start);
+        let mut events = Vec::new();
+        let mut pos = 0;
+        while let Some(rel) = bytes[pos..].iter().position(|&b| b == b'\n') {
+            let seg = &bytes[pos..pos + rel];
+            if self.buf.len().saturating_add(seg.len()) > MAX_SSE_LINE_BYTES {
+                self.fail_overflow(&mut events);
+                return events;
+            }
+            if self.buf.is_empty() {
+                handle_sse_line_parts(
+                    strip_cr(seg),
+                    &mut self.saw_sse,
+                    &mut self.raw_fallback,
+                    &mut self.fallback_overflowed,
+                    &mut events,
+                );
+            } else {
+                self.buf.extend_from_slice(seg);
+                handle_sse_line_parts(
+                    strip_cr(&self.buf),
+                    &mut self.saw_sse,
+                    &mut self.raw_fallback,
+                    &mut self.fallback_overflowed,
+                    &mut events,
+                );
+                self.buf.clear();
+            }
+            pos += rel + 1;
+        }
+        let rem = &bytes[pos..];
+        if !rem.is_empty() {
+            if self.buf.len().saturating_add(rem.len()) > MAX_SSE_LINE_BYTES {
+                self.fail_overflow(&mut events);
+                return events;
+            }
+            self.buf.extend_from_slice(rem);
         }
         events
     }
 
     pub fn finish(&mut self) -> Vec<SseEvent> {
-        if self.buf.is_empty() {
+        if self.overflowed {
             return Vec::new();
         }
-        let mut line = std::mem::take(&mut self.buf);
-        if line.last() == Some(&b'\r') {
-            line.pop();
+        let mut events = Vec::new();
+        if !self.buf.is_empty() {
+            let line = std::mem::take(&mut self.buf);
+            handle_sse_line_parts(
+                strip_cr(&line),
+                &mut self.saw_sse,
+                &mut self.raw_fallback,
+                &mut self.fallback_overflowed,
+                &mut events,
+            );
         }
-        parse_sse_line(&line).into_iter().collect()
+        if !self.saw_sse && events.is_empty() && !self.raw_fallback.is_empty() {
+            let raw = std::mem::take(&mut self.raw_fallback);
+            if let Some(ev) = parse_non_sse_json_body(&raw) {
+                events.push(ev);
+            }
+        }
+        events
     }
 }
 
@@ -86,12 +177,61 @@ fn delta_str<'a>(d: &'a Value, k: &str) -> Option<&'a str> {
     d.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty())
 }
 
-fn parse_sse_line(raw: &[u8]) -> Option<SseEvent> {
-    if raw.is_empty() || raw.starts_with(b":") {
-        return None;
+fn parse_json_event(val: &Value, allow_top_level_error: bool) -> Option<SseEvent> {
+    if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
+        let err_msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| val.get("message").and_then(Value::as_str))
+            .or_else(|| err.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| err.to_string());
+        return Some(SseEvent::Error(err_msg));
     }
-    let line = String::from_utf8_lossy(raw);
-    let data = line.strip_prefix("data:")?.trim();
+    if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
+        if let Some(delta) = choice.get("delta") {
+            if let Some(content) = delta_str(delta, "content") {
+                return Some(SseEvent::Chunk(content.to_string()));
+            }
+            if let Some(r) = delta_str(delta, "reasoning_content")
+                .or_else(|| delta_str(delta, "reasoning"))
+            {
+                return Some(SseEvent::Reasoning(r.chars().count()));
+            }
+        }
+        if let Some(msg) = choice.get("message") {
+            if let Some(content) = delta_str(msg, "content") {
+                return Some(SseEvent::Chunk(content.to_string()));
+            }
+            if let Some(r) =
+                delta_str(msg, "reasoning_content").or_else(|| delta_str(msg, "reasoning"))
+            {
+                return Some(SseEvent::Reasoning(r.chars().count()));
+            }
+        }
+        if let Some(text) = delta_str(choice, "text") {
+            return Some(SseEvent::Chunk(text.to_string()));
+        }
+    }
+    if allow_top_level_error && val.get("choices").is_none() {
+        if let Some(msg) = val
+            .get("message")
+            .and_then(Value::as_str)
+            .or_else(|| val.get("detail").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(SseEvent::Error(msg.to_string()));
+        }
+    }
+    None
+}
+
+fn parse_sse_data(raw_after_colon: &[u8]) -> Option<SseEvent> {
+    let data = String::from_utf8_lossy(raw_after_colon);
+    let data = data.trim();
     if data.is_empty() {
         return None;
     }
@@ -99,22 +239,25 @@ fn parse_sse_line(raw: &[u8]) -> Option<SseEvent> {
         return Some(SseEvent::Done);
     }
     let val: Value = serde_json::from_str(data).ok()?;
-    if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
-        let err_msg = err
-            .get("message")
-            .and_then(|m| m.as_str())
-            .or_else(|| err.as_str())
-            .map(str::to_string)
-            .unwrap_or_else(|| err.to_string());
-        return Some(SseEvent::Error(err_msg));
+    parse_json_event(&val, false)
+}
+
+#[cfg(test)]
+fn parse_sse_line(raw: &[u8]) -> Option<SseEvent> {
+    if raw.is_empty() || raw.starts_with(b":") {
+        return None;
     }
-    let delta = val.get("choices")?.get(0)?.get("delta")?;
-    if let Some(content) = delta_str(delta, "content") {
-        return Some(SseEvent::Chunk(content.to_string()));
+    parse_sse_data(raw.strip_prefix(b"data:")?)
+}
+
+fn parse_non_sse_json_body(raw: &[u8]) -> Option<SseEvent> {
+    let text = String::from_utf8_lossy(raw);
+    let trimmed = text.trim_start_matches('\u{FEFF}').trim();
+    if !trimmed.starts_with('{') {
+        return None;
     }
-    delta_str(delta, "reasoning_content")
-        .or_else(|| delta_str(delta, "reasoning"))
-        .map(|r| SseEvent::Reasoning(r.chars().count()))
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    parse_json_event(&val, true)
 }
 
 pub fn cancel_active_stream(app: &AppHandle, clear_ui: bool) {
@@ -128,6 +271,24 @@ pub fn cancel_active_stream(app: &AppHandle, clear_ui: bool) {
     if clear_ui {
         crate::set_stream_cleared(app);
     }
+}
+
+pub fn prepare_stream_endpoint(settings: &Settings) -> Result<String, String> {
+    let provider_name = provider_display_name(&settings.provider);
+    let trimmed_url = settings.base_url.trim().trim_end_matches('/');
+    if trimmed_url.is_empty() {
+        return Err(format!(
+            "Base URL is missing for {provider_name}. Open Settings to configure it."
+        ));
+    }
+    let valid_url = crate::validate_external_url(trimmed_url)
+        .map_err(|e| format!("Invalid Base URL for {provider_name}: {e}. Open Settings to fix it."))?;
+    if settings.model.trim().is_empty() {
+        return Err(format!(
+            "Model is missing for {provider_name}. Open Settings to configure it."
+        ));
+    }
+    Ok(format!("{valid_url}/chat/completions"))
 }
 
 pub fn start_stateless_stream(app: AppHandle, base64_jpeg: String) {
@@ -163,6 +324,14 @@ pub fn start_stateless_stream(app: AppHandle, base64_jpeg: String) {
         .map(|s| s.clone())
         .unwrap_or_default();
 
+    let endpoint_url = match prepare_stream_endpoint(&settings) {
+        Ok(url) => url,
+        Err(err) => {
+            crate::set_ui_error(&app, err);
+            return;
+        }
+    };
+
     let api_key = match get_api_key_for_provider(&settings.provider) {
         Ok(k) if !k.trim().is_empty() => k,
         Ok(_) => {
@@ -189,7 +358,15 @@ pub fn start_stateless_stream(app: AppHandle, base64_jpeg: String) {
 
     let app_handle = app.clone();
     let handle = tauri::async_runtime::spawn(async move {
-        let res = stream_request(&app_handle, my_gen, &settings, &api_key, base64_jpeg).await;
+        let res = stream_request(
+            &app_handle,
+            my_gen,
+            &endpoint_url,
+            &settings,
+            &api_key,
+            base64_jpeg,
+        )
+        .await;
         let state = app_handle.state::<AppState>();
         let is_current = state.stream_gen.load(Ordering::SeqCst) == my_gen;
         if is_current {
@@ -217,7 +394,7 @@ pub fn start_stateless_stream(app: AppHandle, base64_jpeg: String) {
 
 pub fn build_chat_payload(settings: &Settings, base64_jpeg: &str) -> Value {
     let mut payload = json!({
-        "model": settings.model,
+        "model": settings.model.trim(),
         "stream": true,
         "messages": [
             {
@@ -397,6 +574,22 @@ pub fn parse_models_response(val: &Value) -> ProviderModelsInfo {
     info
 }
 
+async fn read_bounded_error_body(mut resp: reqwest::Response) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
+        if remaining == 0 {
+            break;
+        }
+        let take = chunk.len().min(remaining);
+        buf.extend_from_slice(&chunk[..take]);
+        if buf.len() >= MAX_ERROR_BODY_BYTES {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 pub async fn fetch_provider_models(
     base_url: &str,
     api_key: &str,
@@ -426,7 +619,7 @@ pub async fn fetch_provider_models(
             .get("x-coarena-maintenance")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_bounded_error_body(resp).await;
         return Err(format_http_error(
             status.as_u16(),
             retry_after.as_deref(),
@@ -496,19 +689,23 @@ fn interrupted_markdown(full_md: &str, err: &str) -> String {
 async fn stream_request(
     app: &AppHandle,
     my_gen: u64,
+    endpoint_url: &str,
     settings: &Settings,
     api_key: &str,
     base64_jpeg: String,
 ) -> Result<(), String> {
     let client = stream_http_client()?;
 
-    let url = format!("{}/chat/completions", settings.base_url.trim_end_matches('/'));
     let payload = build_chat_payload(settings, &base64_jpeg);
-
-    let mut resp = client
-        .post(&url)
+    let req = client
+        .post(endpoint_url)
         .bearer_auth(api_key)
-        .json(&payload)
+        .json(&payload);
+    // Free request JSON and base64 image (~0.6-1.5 MiB) before awaiting the network stream.
+    drop(payload);
+    drop(base64_jpeg);
+
+    let mut resp = req
         .send()
         .await
         .map_err(|e| format_reqwest_error(&e))?;
@@ -525,7 +722,7 @@ async fn stream_request(
             .get("x-coarena-maintenance")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let body = resp.text().await.unwrap_or_default();
+        let body = read_bounded_error_body(resp).await;
         return Err(format_http_error(
             status.as_u16(),
             retry_after.as_deref(),
@@ -869,5 +1066,156 @@ mod tests {
             parse_sse_line(br#"data: {"choices":[{"delta":{"content":""}}]}"#),
             None
         );
+    }
+
+    #[test]
+    fn prepare_stream_endpoint_validates_base_url_and_model() {
+        for bad_url in [
+            "",
+            "   ",
+            "///",
+            "ftp://example.com/v1",
+            "javascript:alert(1)",
+            "https://",
+            "https://bad host/v1",
+        ] {
+            let s = Settings {
+                provider: "custom".into(),
+                base_url: bad_url.into(),
+                model: "local-vlm".into(),
+                ..Default::default()
+            };
+            assert!(
+                prepare_stream_endpoint(&s).is_err(),
+                "expected bad URL '{bad_url}' to fail"
+            );
+        }
+
+        for bad_model in ["", "   ", "\t\n"] {
+            let s = Settings {
+                provider: "custom".into(),
+                base_url: "https://my.local/v1".into(),
+                model: bad_model.into(),
+                ..Default::default()
+            };
+            let err = prepare_stream_endpoint(&s).unwrap_err();
+            assert!(err.contains("Model"), "unexpected error: {err}");
+        }
+
+        let https = Settings {
+            provider: "custom".into(),
+            base_url: " https://my.local/v1/// ".into(),
+            model: " local-vlm ".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            prepare_stream_endpoint(&https).unwrap(),
+            "https://my.local/v1/chat/completions"
+        );
+        assert_eq!(build_chat_payload(&https, "abc")["model"], "local-vlm");
+
+        let http = Settings {
+            provider: "custom".into(),
+            base_url: "http://localhost:11434/v1/".into(),
+            model: "llava".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            prepare_stream_endpoint(&http).unwrap(),
+            "http://localhost:11434/v1/chat/completions"
+        );
+    }
+
+    #[test]
+    fn sse_parser_caps_unbounded_line_without_newlines() {
+        let mut parser = SseByteParser::default();
+        let big = vec![b'a'; MAX_SSE_LINE_BYTES + 1];
+        let events = parser.push(&big);
+        assert_eq!(events, vec![SseEvent::Error(LINE_OVERFLOW_ERR.into())]);
+        assert!(parser.buf.is_empty());
+        assert!(parser.raw_fallback.is_empty());
+        assert!(parser.push(b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"}}]}\n").is_empty());
+        assert!(parser.finish().is_empty());
+
+        // Large single chunk composed of short newline-delimited SSE lines must succeed.
+        let mut ok_parser = SseByteParser::default();
+        let line = b"data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n";
+        let repeats = (MAX_SSE_LINE_BYTES / line.len()) + 5;
+        let mut batch = Vec::with_capacity(repeats * line.len());
+        for _ in 0..repeats {
+            batch.extend_from_slice(line);
+        }
+        let ok_events = ok_parser.push(&batch);
+        assert_eq!(ok_events.len(), repeats);
+        assert_eq!(ok_events[0], SseEvent::Chunk("a".into()));
+        assert!(ok_parser.finish().is_empty());
+    }
+
+    #[test]
+    fn sse_parser_parses_non_sse_json_errors_and_completions_on_eof() {
+        // Single-line JSON error without trailing newline.
+        let mut p = SseByteParser::default();
+        assert!(p.push(br#"{"error":{"message":"bad key"}}"#).is_empty());
+        assert_eq!(p.finish(), vec![SseEvent::Error("bad key".into())]);
+
+        // Pretty-printed multi-line JSON error with newlines.
+        let mut p = SseByteParser::default();
+        assert!(p
+            .push(b"{\n  \"error\": {\n    \"message\": \"rate limited\"\n  }\n}\n")
+            .is_empty());
+        assert_eq!(p.finish(), vec![SseEvent::Error("rate limited".into())]);
+
+        // Error string with top-level message fallback.
+        let mut p = SseByteParser::default();
+        p.push(br#"{"error":"maintenance_mode","message":"System busy"}"#);
+        assert_eq!(p.finish(), vec![SseEvent::Error("System busy".into())]);
+
+        // Top-level detail error without "error" key.
+        let mut p = SseByteParser::default();
+        p.push(br#"{"detail":"Not authenticated"}"#);
+        assert_eq!(p.finish(), vec![SseEvent::Error("Not authenticated".into())]);
+
+        // UTF-8 BOM prefixed JSON error.
+        let mut p = SseByteParser::default();
+        p.push("\u{FEFF}{\"error\":\"boom\"}".as_bytes());
+        assert_eq!(p.finish(), vec![SseEvent::Error("boom".into())]);
+
+        // SSE keep-alive comment followed by raw JSON error still parses on EOF.
+        let mut p = SseByteParser::default();
+        assert!(p
+            .push(b": keep-alive\n{\"error\":{\"message\":\"upstream down\"}}\n")
+            .is_empty());
+        assert_eq!(p.finish(), vec![SseEvent::Error("upstream down".into())]);
+
+        // Single-line and multi-line non-SSE completion payloads.
+        let mut p = SseByteParser::default();
+        p.push(br#"{"choices":[{"message":{"content":"hello world"}}]}"#);
+        assert_eq!(p.finish(), vec![SseEvent::Chunk("hello world".into())]);
+
+        let mut p = SseByteParser::default();
+        p.push(b"{\n  \"choices\": [{\n    \"message\": { \"content\": \"ok\" }\n  }]\n}\n");
+        assert_eq!(p.finish(), vec![SseEvent::Chunk("ok".into())]);
+
+        // Non-JSON HTML body yields nothing on EOF.
+        let mut p = SseByteParser::default();
+        p.push(b"<html><body>502 Bad Gateway</body></html>");
+        assert!(p.finish().is_empty());
+
+        // Normal SSE stream ignores event: lines and never emits duplicate EOF fallback.
+        let mut p = SseByteParser::default();
+        let evs = p.push(b"event: message\ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n");
+        assert_eq!(evs, vec![SseEvent::Chunk("hi".into())]);
+        assert!(p.finish().is_empty());
+
+        // Oversized multi-line non-SSE body drops fallback cleanly without OOM or overflow error.
+        let mut p = SseByteParser::default();
+        let chunk_line = vec![b'x'; 4096];
+        for _ in 0..((MAX_SSE_LINE_BYTES / 4096) + 4) {
+            assert!(p.push(&chunk_line).is_empty());
+            assert!(p.push(b"\n").is_empty());
+        }
+        assert!(p.raw_fallback.is_empty());
+        assert!(p.fallback_overflowed);
+        assert!(p.finish().is_empty());
     }
 }

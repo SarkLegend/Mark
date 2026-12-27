@@ -71,7 +71,7 @@ mod win {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
             let _ = SetWindowPos(
                 hwnd,
-                HWND_TOPMOST,
+                Some(HWND_TOPMOST),
                 0,
                 0,
                 0,
@@ -109,7 +109,7 @@ mod win {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(
                 hwnd,
-                HWND_TOPMOST,
+                Some(HWND_TOPMOST),
                 0,
                 0,
                 0,
@@ -131,7 +131,7 @@ mod win {
         let mut last_err = String::new();
         let mut opened = false;
         for attempt in 0..5 {
-            match unsafe { OpenClipboard(HWND(std::ptr::null_mut())) } {
+            match unsafe { OpenClipboard(None) } {
                 Ok(()) => {
                     opened = true;
                     break;
@@ -165,7 +165,7 @@ mod win {
         let ptr = unsafe { GlobalLock(hglobal) };
         if ptr.is_null() {
             unsafe {
-                let _ = GlobalFree(hglobal);
+                let _ = GlobalFree(Some(hglobal));
             }
             return Err("GlobalLock failed".into());
         }
@@ -175,9 +175,9 @@ mod win {
             let _ = GlobalUnlock(hglobal);
         }
 
-        if let Err(e) = unsafe { SetClipboardData(CF_UNICODETEXT, HANDLE(hglobal.0)) } {
+        if let Err(e) = unsafe { SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hglobal.0))) } {
             unsafe {
-                let _ = GlobalFree(hglobal);
+                let _ = GlobalFree(Some(hglobal));
             }
             return Err(format!("SetClipboardData failed: {e}"));
         }

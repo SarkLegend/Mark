@@ -217,6 +217,58 @@ pub fn infer_provider_from_url(base_url: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderSwitchPlan {
+    pub provider: String,
+    pub base_url: Option<String>,
+    pub model: Option<String>,
+    pub effective_url: String,
+    pub effective_model: String,
+    pub should_sync: bool,
+}
+
+pub fn plan_provider_switch(
+    provider: &str,
+    current_base_url: &str,
+    current_model: &str,
+) -> ProviderSwitchPlan {
+    let next_provider = normalize_provider(provider);
+    if next_provider != "custom" {
+        let spec = provider_spec(&next_provider);
+        return ProviderSwitchPlan {
+            provider: next_provider,
+            base_url: Some(spec.base_url.to_string()),
+            model: Some(spec.model.to_string()),
+            effective_url: spec.base_url.to_string(),
+            effective_model: spec.model.to_string(),
+            should_sync: true,
+        };
+    }
+
+    let trimmed_url = current_base_url.trim();
+    let trimmed_model = current_model.trim();
+    let from_builtin = trimmed_url.is_empty() || infer_provider_from_url(trimmed_url) != "custom";
+    if from_builtin {
+        ProviderSwitchPlan {
+            provider: next_provider,
+            base_url: Some(String::new()),
+            model: Some(String::new()),
+            effective_url: String::new(),
+            effective_model: String::new(),
+            should_sync: false,
+        }
+    } else {
+        ProviderSwitchPlan {
+            provider: next_provider,
+            base_url: None,
+            model: None,
+            effective_url: trimmed_url.to_string(),
+            effective_model: trimmed_model.to_string(),
+            should_sync: false,
+        }
+    }
+}
+
 pub fn provider_defaults(provider: &str) -> (&'static str, &'static str) {
     let spec = provider_spec(provider);
     (spec.base_url, spec.model)
@@ -362,15 +414,38 @@ pub fn load_from_path(path: &Path) -> Settings {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return Settings::default();
     };
-    let has_provider = val
-        .as_object()
-        .map(|o| o.contains_key("provider"))
-        .unwrap_or(false);
-    let mut parsed: Settings = serde_json::from_value(val).unwrap_or_default();
+    let obj = val.as_object();
+    let has_provider = obj.map(|o| o.contains_key("provider")).unwrap_or(false);
+    let has_base_url = obj.map(|o| o.contains_key("baseUrl")).unwrap_or(false);
+    let has_model = obj.map(|o| o.contains_key("model")).unwrap_or(false);
+    let Ok(mut parsed) = serde_json::from_value::<Settings>(val) else {
+        return Settings::default();
+    };
     parsed.provider = if has_provider {
         normalize_provider(&parsed.provider)
     } else {
         infer_provider_from_url(&parsed.base_url)
+    };
+    let (def_url, def_model) = provider_defaults(&parsed.provider);
+    parsed.base_url = if has_base_url {
+        let trimmed = parsed.base_url.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            def_url.into()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        def_url.into()
+    };
+    parsed.model = if has_model {
+        let trimmed = parsed.model.trim();
+        if trimmed.is_empty() {
+            def_model.into()
+        } else {
+            trimmed.to_string()
+        }
+    } else {
+        def_model.into()
     };
     parsed.opacity = clamp_opacity(parsed.opacity);
     parsed.reasoning_effort = normalize_reasoning_effort(&parsed.reasoning_effort);
@@ -391,6 +466,9 @@ pub fn save_to_path(path: &Path, settings: &Settings) -> Result<Settings, String
         normalized.base_url = def_url.into();
     }
     if normalized.model.trim().is_empty() {
+        if def_model.is_empty() {
+            return Err("Model is required for Custom provider".into());
+        }
         normalized.model = def_model.into();
     } else {
         normalized.model = normalized.model.trim().to_string();
@@ -436,6 +514,29 @@ pub fn load_settings_disk() -> Settings {
 pub fn save_settings_disk(settings: &Settings) -> Result<Settings, String> {
     let path = settings_path()?;
     save_to_path(&path, settings)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiKeyAction<'a> {
+    Keep,
+    Set(&'a str),
+    Delete,
+}
+
+pub fn plan_api_key_update<'a>(input: Option<&'a str>, read_failed: bool) -> ApiKeyAction<'a> {
+    let Some(raw) = input else {
+        return ApiKeyAction::Keep;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        if read_failed {
+            ApiKeyAction::Keep
+        } else {
+            ApiKeyAction::Delete
+        }
+    } else {
+        ApiKeyAction::Set(trimmed)
+    }
 }
 
 pub fn get_api_key_for_provider(provider: &str) -> Result<String, String> {
@@ -637,20 +738,156 @@ mod tests {
             assert!(!dir.join("settings.json.tmp").exists());
         }
 
+        for blank in ["", "   ", "\t\n"] {
+            let err = save_to_path(
+                &path,
+                &Settings {
+                    provider: "custom".into(),
+                    base_url: "https://my.local/v1/".into(),
+                    model: blank.into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("Model"), "unexpected error: {err}");
+            assert!(err.contains("Custom"), "unexpected error: {err}");
+            assert!(!path.exists());
+            assert!(!dir.join("settings.json.tmp").exists());
+        }
+
         let saved = save_to_path(
             &path,
             &Settings {
                 provider: "custom".into(),
                 base_url: "https://my.local/v1/".into(),
-                model: String::new(),
+                model: " local-vlm ".into(),
                 ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(saved.provider, "custom");
         assert_eq!(saved.base_url, "https://my.local/v1");
-        assert_eq!(saved.model, "");
+        assert_eq!(saved.model, "local-vlm");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_from_path_never_injects_hexide_defaults_for_custom_or_other_providers() {
+        let dir = temp_dir("load_custom_defaults");
+
+        let cases = [
+            ("only_custom.json", r#"{"provider":"custom"}"#, "custom", "", ""),
+            (
+                "custom_url_only.json",
+                r#"{"provider":"custom","baseUrl":"https://my.local/v1/"}"#,
+                "custom",
+                "https://my.local/v1",
+                "",
+            ),
+            (
+                "custom_model_only.json",
+                r#"{"provider":"custom","model":" local-vlm "}"#,
+                "custom",
+                "",
+                "local-vlm",
+            ),
+            (
+                "custom_blanks.json",
+                r#"{"provider":"custom","baseUrl":"   ","model":"  "}"#,
+                "custom",
+                "",
+                "",
+            ),
+            (
+                "infer_custom_no_model.json",
+                r#"{"baseUrl":"https://my.local/v1"}"#,
+                "custom",
+                "https://my.local/v1",
+                "",
+            ),
+            (
+                "only_eide.json",
+                r#"{"provider":"eide"}"#,
+                "eide",
+                EIDE_BASE_URL,
+                EIDE_DEFAULT_MODEL,
+            ),
+            (
+                "only_coarena.json",
+                r#"{"provider":"coarena"}"#,
+                "coarena",
+                COARENA_BASE_URL,
+                COARENA_DEFAULT_MODEL,
+            ),
+        ];
+
+        for (file, json, exp_provider, exp_url, exp_model) in cases {
+            let p = dir.join(file);
+            fs::write(&p, json).unwrap();
+            let loaded = load_from_path(&p);
+            assert_eq!(loaded.provider, exp_provider, "case {file}");
+            assert_eq!(loaded.base_url, exp_url, "case {file}");
+            assert_eq!(loaded.model, exp_model, "case {file}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_provider_switch_clears_builtin_fields_and_skips_sync_for_custom() {
+        for url in [
+            HEXIDE_BASE_URL,
+            EIDE_BASE_URL,
+            COARENA_BASE_URL,
+            " HTTPS://GATEWAY.HEXIDE.FUN/v1/ ",
+            "",
+            "   ",
+        ] {
+            let plan = plan_provider_switch("custom", url, "some-model");
+            assert_eq!(plan.provider, "custom");
+            assert_eq!(plan.base_url.as_deref(), Some(""));
+            assert_eq!(plan.model.as_deref(), Some(""));
+            assert_eq!(plan.effective_url, "");
+            assert_eq!(plan.effective_model, "");
+            assert!(!plan.should_sync, "custom switch from '{url}' must not sync");
+        }
+
+        let keep = plan_provider_switch("custom", " https://my.local/v1 ", " my-model ");
+        assert_eq!(keep.provider, "custom");
+        assert_eq!(keep.base_url, None);
+        assert_eq!(keep.model, None);
+        assert_eq!(keep.effective_url, "https://my.local/v1");
+        assert_eq!(keep.effective_model, "my-model");
+        assert!(!keep.should_sync);
+
+        for id in ["hexide", "eide", "coarena"] {
+            let spec = provider_spec(id);
+            let plan = plan_provider_switch(id, "https://my.local/v1", "my-model");
+            assert_eq!(plan.provider, id);
+            assert_eq!(plan.base_url.as_deref(), Some(spec.base_url));
+            assert_eq!(plan.model.as_deref(), Some(spec.model));
+            assert_eq!(plan.effective_url, spec.base_url);
+            assert_eq!(plan.effective_model, spec.model);
+            assert!(plan.should_sync);
+        }
+    }
+
+    #[test]
+    fn plan_api_key_update_preserves_key_when_untouched_or_read_failed() {
+        assert_eq!(plan_api_key_update(None, false), ApiKeyAction::Keep);
+        assert_eq!(plan_api_key_update(None, true), ApiKeyAction::Keep);
+        assert_eq!(plan_api_key_update(Some(""), true), ApiKeyAction::Keep);
+        assert_eq!(plan_api_key_update(Some("   \t"), true), ApiKeyAction::Keep);
+        assert_eq!(plan_api_key_update(Some(""), false), ApiKeyAction::Delete);
+        assert_eq!(plan_api_key_update(Some("   "), false), ApiKeyAction::Delete);
+        assert_eq!(
+            plan_api_key_update(Some(" sk-1 "), false),
+            ApiKeyAction::Set("sk-1")
+        );
+        assert_eq!(
+            plan_api_key_update(Some(" sk-1 "), true),
+            ApiKeyAction::Set("sk-1")
+        );
     }
 }

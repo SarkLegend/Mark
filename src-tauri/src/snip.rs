@@ -1,6 +1,103 @@
 use crate::capture::{self, PendingSnip};
 use crate::{ai, register_snip_escape, unregister_snip_escape};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
+
+pub(crate) struct SnipGate {
+    gen: AtomicU64,
+    active: AtomicBool,
+}
+
+pub(crate) struct SnipGuard<'a> {
+    gate: &'a SnipGate,
+    gen: u64,
+}
+
+impl SnipGate {
+    pub const fn new() -> Self {
+        Self {
+            gen: AtomicU64::new(0),
+            active: AtomicBool::new(false),
+        }
+    }
+
+    pub fn next_generation(&self) -> u64 {
+        self.gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn cancel(&self) -> u64 {
+        self.gen.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn is_current(&self, gen: u64) -> bool {
+        self.gen.load(Ordering::SeqCst) == gen
+    }
+
+    #[cfg(test)]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+
+    pub fn acquire_for_generation(
+        &self,
+        gen: u64,
+        timeout: Duration,
+        mut on_wait: impl FnMut(),
+    ) -> Option<SnipGuard<'_>> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !self.is_current(gen) {
+                return None;
+            }
+            if self
+                .active
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                if self.is_current(gen) {
+                    return Some(SnipGuard { gate: self, gen });
+                }
+                self.active.store(false, Ordering::SeqCst);
+                return None;
+            }
+            on_wait();
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+impl SnipGuard<'_> {
+    pub fn is_current(&self) -> bool {
+        self.gate.is_current(self.gen)
+    }
+}
+
+impl Drop for SnipGuard<'_> {
+    fn drop(&mut self) {
+        self.gate.active.store(false, Ordering::SeqCst);
+    }
+}
+
+static SNIP_GATE: SnipGate = SnipGate::new();
+
+pub fn begin_snip_session() -> u64 {
+    let gen = SNIP_GATE.next_generation();
+    win::post_close_active_hwnd();
+    gen
+}
+
+pub fn is_snip_session_current(gen: u64) -> bool {
+    SNIP_GATE.is_current(gen)
+}
+
+pub fn cancel_active_snip() {
+    SNIP_GATE.cancel();
+    win::post_close_active_hwnd();
+}
 
 pub fn clamp_drag_point(x: i32, y: i32, w: i32, h: i32) -> (i32, i32) {
     (x.clamp(0, w.max(0)), y.clamp(0, h.max(0)))
@@ -32,6 +129,64 @@ pub fn place_badge_origin(
         (ry0 + gap).clamp(gap, max_y)
     };
     (x, y)
+}
+
+pub type PixelRect = (i32, i32, i32, i32);
+
+pub fn clamp_rect(rect: PixelRect, img_w: i32, img_h: i32) -> Option<PixelRect> {
+    let w = img_w.max(0);
+    let h = img_h.max(0);
+    let l = rect.0.clamp(0, w);
+    let t = rect.1.clamp(0, h);
+    let r = rect.2.clamp(0, w);
+    let b = rect.3.clamp(0, h);
+    (r > l && b > t).then_some((l, t, r, b))
+}
+
+pub fn union_rects(a: Option<PixelRect>, b: Option<PixelRect>) -> Option<PixelRect> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some((x.0.min(y.0), x.1.min(y.1), x.2.max(y.2), x.3.max(y.3))),
+        (Some(x), None) => Some(x),
+        (None, Some(y)) => Some(y),
+        (None, None) => None,
+    }
+}
+
+pub fn intersect_rect(a: PixelRect, b: PixelRect) -> Option<PixelRect> {
+    let l = a.0.max(b.0);
+    let t = a.1.max(b.1);
+    let r = a.2.min(b.2);
+    let btm = a.3.min(b.3);
+    (r > l && btm > t).then_some((l, t, r, btm))
+}
+
+pub fn subtract_rect(outer: PixelRect, hole: PixelRect) -> [Option<PixelRect>; 4] {
+    let Some(h) = intersect_rect(outer, hole) else {
+        return [Some(outer), None, None, None];
+    };
+    let top = (h.1 > outer.1).then_some((outer.0, outer.1, outer.2, h.1));
+    let bottom = (h.3 < outer.3).then_some((outer.0, h.3, outer.2, outer.3));
+    let left = (h.0 > outer.0).then_some((outer.0, h.1, h.0, h.3));
+    let right = (h.2 < outer.2).then_some((h.2, h.1, outer.2, h.3));
+    [top, bottom, left, right]
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn selection_dirty_bounds(
+    sel: PixelRect,
+    badge_w: i32,
+    badge_h: i32,
+    img_w: i32,
+    img_h: i32,
+    gap: i32,
+) -> Option<PixelRect> {
+    if sel.2 <= sel.0 || sel.3 <= sel.1 {
+        return None;
+    }
+    let (raw_bx, by) = place_badge_origin(sel.0, sel.1, sel.3, badge_w, badge_h, img_w, img_h, gap);
+    let bx = raw_bx.clamp(0, (img_w - badge_w).max(0));
+    let badge = (bx, by, bx + badge_w, by + badge_h);
+    union_rects(Some(sel), Some(badge)).and_then(|r| clamp_rect(r, img_w, img_h))
 }
 
 pub fn write_bgra_pair_into(rgba: &[u8], bright: &mut [u8], dim: &mut [u8]) {
@@ -68,18 +223,18 @@ mod win {
     use core::ffi::c_void;
     use std::mem;
     use std::ptr;
-    use std::sync::atomic::{AtomicIsize, Ordering};
+    use std::sync::atomic::AtomicIsize;
     use std::sync::Once;
-    use std::time::Duration;
     use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+    use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateDIBSection,
         CreateFontW, CreatePen, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
         FillRect, FrameRect, GetDC, InvalidateRect, ReleaseDC, RoundRect, SelectObject, SetBkMode,
         SetTextColor, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CALCRECT,
-        DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
-        HPEN, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+        DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FONT_CHARSET, FONT_CLIP_PRECISION,
+        FONT_OUTPUT_PRECISION, FONT_QUALITY, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN,
+        PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -87,7 +242,7 @@ mod win {
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
         GetWindowLongPtrW, LoadCursorW, PostMessageW, PostQuitMessage, RegisterClassExW, SetCursor,
         SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
-        CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HCURSOR, HMENU, HWND_TOPMOST, IDC_ARROW,
+        CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HCURSOR, HWND_TOPMOST, IDC_ARROW,
         MA_NOACTIVATE, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE, SW_SHOWNOACTIVATE,
         WINDOW_DISPLAY_AFFINITY, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
         WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
@@ -110,6 +265,8 @@ mod win {
         bright_dc: HDC,
         bright_bmp: HBITMAP,
         bright_old: HGDIOBJ,
+        bright_ptr: *const u8,
+        pixel_bytes: usize,
         back_dc: HDC,
         back_bmp: HBITMAP,
         back_old: HGDIOBJ,
@@ -120,6 +277,11 @@ mod win {
         pill_bg_brush: HBRUSH,
         badge_pen: HPEN,
         hint_pen: HPEN,
+        hint_pill: MeasuredPill,
+        hint_rect: PixelRect,
+        max_badge_w: i32,
+        max_badge_h: i32,
+        last_painted_rect: Option<PixelRect>,
         dragging: bool,
         start_x: i32,
         start_y: i32,
@@ -134,41 +296,41 @@ mod win {
                 if !self.dim_dc.is_invalid() {
                     let _ = SelectObject(self.dim_dc, self.dim_old);
                     if !self.dim_bmp.is_invalid() {
-                        let _ = DeleteObject(self.dim_bmp);
+                        let _ = DeleteObject(self.dim_bmp.into());
                     }
                     let _ = DeleteDC(self.dim_dc);
                 }
                 if !self.bright_dc.is_invalid() {
                     let _ = SelectObject(self.bright_dc, self.bright_old);
                     if !self.bright_bmp.is_invalid() {
-                        let _ = DeleteObject(self.bright_bmp);
+                        let _ = DeleteObject(self.bright_bmp.into());
                     }
                     let _ = DeleteDC(self.bright_dc);
                 }
                 if !self.back_dc.is_invalid() {
                     let _ = SelectObject(self.back_dc, self.back_old);
                     if !self.back_bmp.is_invalid() {
-                        let _ = DeleteObject(self.back_bmp);
+                        let _ = DeleteObject(self.back_bmp.into());
                     }
                     let _ = DeleteDC(self.back_dc);
                 }
                 if !self.font.is_invalid() {
-                    let _ = DeleteObject(self.font);
+                    let _ = DeleteObject(self.font.into());
                 }
                 if !self.border_brush.is_invalid() {
-                    let _ = DeleteObject(self.border_brush);
+                    let _ = DeleteObject(self.border_brush.into());
                 }
                 if !self.corner_brush.is_invalid() {
-                    let _ = DeleteObject(self.corner_brush);
+                    let _ = DeleteObject(self.corner_brush.into());
                 }
                 if !self.pill_bg_brush.is_invalid() {
-                    let _ = DeleteObject(self.pill_bg_brush);
+                    let _ = DeleteObject(self.pill_bg_brush.into());
                 }
                 if !self.badge_pen.is_invalid() {
-                    let _ = DeleteObject(self.badge_pen);
+                    let _ = DeleteObject(self.badge_pen.into());
                 }
                 if !self.hint_pen.is_invalid() {
-                    let _ = DeleteObject(self.hint_pen);
+                    let _ = DeleteObject(self.hint_pen.into());
                 }
             }
         }
@@ -178,7 +340,7 @@ mod win {
         if !dc.is_invalid() {
             let _ = SelectObject(dc, old);
             if !bmp.is_invalid() {
-                let _ = DeleteObject(bmp);
+                let _ = DeleteObject(bmp.into());
             }
             let _ = DeleteDC(dc);
         }
@@ -188,7 +350,7 @@ mod win {
         w: i32,
         h: i32,
     ) -> Result<(HDC, HBITMAP, HGDIOBJ, *mut u8), String> {
-        let dc = CreateCompatibleDC(HDC::default());
+        let dc = CreateCompatibleDC(None);
         if dc.is_invalid() {
             return Err("CreateCompatibleDC failed".into());
         }
@@ -205,17 +367,17 @@ mod win {
             ..Default::default()
         };
         let mut bits_ptr: *mut c_void = ptr::null_mut();
-        let bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, HANDLE::default(), 0)
+        let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
             .map_err(|e| {
                 let _ = DeleteDC(dc);
                 format!("CreateDIBSection failed: {e}")
             })?;
         if bits_ptr.is_null() {
-            let _ = DeleteObject(bmp);
+            let _ = DeleteObject(bmp.into());
             let _ = DeleteDC(dc);
             return Err("CreateDIBSection returned null buffer".into());
         }
-        let old = SelectObject(dc, bmp);
+        let old = SelectObject(dc, bmp.into());
         Ok((dc, bmp, old, bits_ptr as *mut u8))
     }
 
@@ -227,8 +389,14 @@ mod win {
         (((lp.0 as usize) >> 16) & 0xFFFF) as u16 as i16 as i32
     }
 
-    unsafe fn measure_pill(hdc: HDC, font: HFONT, text: &str, scale: f64) -> (i32, i32) {
-        let old_font = SelectObject(hdc, font);
+    struct MeasuredPill {
+        wide: Vec<u16>,
+        w: i32,
+        h: i32,
+    }
+
+    unsafe fn measure_pill(hdc: HDC, font: HFONT, text: &str, scale: f64) -> MeasuredPill {
+        let old_font = SelectObject(hdc, font.into());
         let mut wide: Vec<u16> = text.encode_utf16().collect();
         let mut text_rc = RECT::default();
         let _ = DrawTextW(
@@ -240,59 +408,61 @@ mod win {
         let _ = SelectObject(hdc, old_font);
         let pad_x = (10.0 * scale).round() as i32;
         let pad_y = (4.0 * scale).round() as i32;
-        (
-            (text_rc.right - text_rc.left) + pad_x * 2,
-            (text_rc.bottom - text_rc.top) + pad_y * 2,
-        )
+        MeasuredPill {
+            wide,
+            w: (text_rc.right - text_rc.left) + pad_x * 2,
+            h: (text_rc.bottom - text_rc.top) + pad_y * 2,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_pill(
+    unsafe fn draw_measured_pill(
         hdc: HDC,
         font: HFONT,
-        text: &str,
-        center_x: Option<i32>,
-        left_x: Option<i32>,
+        pill: &mut MeasuredPill,
+        x: i32,
         top_y: i32,
-        max_w: i32,
         bg_brush: HBRUSH,
         border_pen: HPEN,
         fg: COLORREF,
         scale: f64,
     ) {
-        let (pill_w, pill_h) = measure_pill(hdc, font, text, scale);
-        let old_font = SelectObject(hdc, font);
+        let old_font = SelectObject(hdc, font.into());
         let _ = SetBkMode(hdc, TRANSPARENT);
         let _ = SetTextColor(hdc, fg);
 
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        let raw_x = match (center_x, left_x) {
-            (Some(cx), _) => cx - pill_w / 2,
-            (None, Some(lx)) => lx,
-            (None, None) => 0,
-        };
-        let x = raw_x.clamp(0, (max_w - pill_w).max(0));
-
-        let old_brush = SelectObject(hdc, bg_brush);
-        let old_pen = SelectObject(hdc, border_pen);
+        let old_brush = SelectObject(hdc, bg_brush.into());
+        let old_pen = SelectObject(hdc, border_pen.into());
         let radius = (10.0 * scale).round() as i32;
-        let _ = RoundRect(hdc, x, top_y, x + pill_w, top_y + pill_h, radius, radius);
+        let _ = RoundRect(hdc, x, top_y, x + pill.w, top_y + pill.h, radius, radius);
         let _ = SelectObject(hdc, old_pen);
         let _ = SelectObject(hdc, old_brush);
 
         let mut draw_rc = RECT {
             left: x,
             top: top_y,
-            right: x + pill_w,
-            bottom: top_y + pill_h,
+            right: x + pill.w,
+            bottom: top_y + pill.h,
         };
         let _ = DrawTextW(
             hdc,
-            &mut wide,
+            &mut pill.wide,
             &mut draw_rc,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
         );
         let _ = SelectObject(hdc, old_font);
+    }
+
+    unsafe fn invalidate_pixel_rect(hwnd: HWND, rect: Option<PixelRect>) {
+        if let Some((left, top, right, bottom)) = rect {
+            let rc = RECT {
+                left,
+                top,
+                right,
+                bottom,
+            };
+            let _ = InvalidateRect(Some(hwnd), Some(&rc), false);
+        }
     }
 
     unsafe fn paint_corner_brackets(
@@ -330,21 +500,21 @@ mod win {
         }
     }
 
-    unsafe fn paint_snip(hwnd: HWND, st: &SnipState) {
+    unsafe fn paint_snip(hwnd: HWND, st: &mut SnipState) {
         let mut ps = PAINTSTRUCT::default();
         let hdc = BeginPaint(hwnd, &mut ps);
         if !hdc.is_invalid() {
-            let _ = BitBlt(
-                st.back_dc,
-                0,
-                0,
+            let dirty = clamp_rect(
+                (ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom),
                 st.img_w,
                 st.img_h,
-                st.dim_dc,
-                0,
-                0,
-                SRCCOPY,
             );
+            let Some((px0, py0, px1, py1)) = dirty else {
+                let _ = EndPaint(hwnd, &ps);
+                return;
+            };
+            let pw = px1 - px0;
+            let ph = py1 - py0;
 
             if st.dragging {
                 let (rx0, ry0, rx1, ry1) =
@@ -352,17 +522,50 @@ mod win {
                 let rw = rx1 - rx0;
                 let rh = ry1 - ry0;
                 if rw > 0 && rh > 0 {
-                    let _ = BitBlt(
-                        st.back_dc,
-                        rx0,
-                        ry0,
-                        rw,
-                        rh,
-                        st.bright_dc,
-                        rx0,
-                        ry0,
-                        SRCCOPY,
-                    );
+                    if let Some((bx0, by0, bx1, by1)) =
+                        intersect_rect((rx0, ry0, rx1, ry1), (px0, py0, px1, py1))
+                    {
+                        for (dx0, dy0, dx1, dy1) in
+                            subtract_rect((px0, py0, px1, py1), (bx0, by0, bx1, by1))
+                                .into_iter()
+                                .flatten()
+                        {
+                            let _ = BitBlt(
+                                st.back_dc,
+                                dx0,
+                                dy0,
+                                dx1 - dx0,
+                                dy1 - dy0,
+                                Some(st.dim_dc),
+                                dx0,
+                                dy0,
+                                SRCCOPY,
+                            );
+                        }
+                        let _ = BitBlt(
+                            st.back_dc,
+                            bx0,
+                            by0,
+                            bx1 - bx0,
+                            by1 - by0,
+                            Some(st.bright_dc),
+                            bx0,
+                            by0,
+                            SRCCOPY,
+                        );
+                    } else {
+                        let _ = BitBlt(
+                            st.back_dc,
+                            px0,
+                            py0,
+                            pw,
+                            ph,
+                            Some(st.dim_dc),
+                            px0,
+                            py0,
+                            SRCCOPY,
+                        );
+                    }
 
                     let outer = RECT {
                         left: rx0,
@@ -382,60 +585,88 @@ mod win {
                     );
 
                     let label = format!("{rw} \u{00D7} {rh} px");
-                    let (pill_w, pill_h) = measure_pill(st.back_dc, st.font, &label, st.scale);
+                    let mut pill = measure_pill(st.back_dc, st.font, &label, st.scale);
                     let gap = (6.0 * st.scale).round() as i32;
-                    let (badge_x, badge_y) = place_badge_origin(
+                    let (raw_bx, badge_y) = place_badge_origin(
                         rx0,
                         ry0,
                         ry1,
-                        pill_w,
-                        pill_h,
+                        pill.w,
+                        pill.h,
                         st.img_w,
                         st.img_h,
                         gap,
                     );
-                    draw_pill(
+                    let badge_x = raw_bx.clamp(0, (st.img_w - pill.w).max(0));
+                    let badge_rect = (badge_x, badge_y, badge_x + pill.w, badge_y + pill.h);
+                    draw_measured_pill(
                         st.back_dc,
                         st.font,
-                        &label,
-                        None,
-                        Some(badge_x),
+                        &mut pill,
+                        badge_x,
                         badge_y,
-                        st.img_w,
                         st.pill_bg_brush,
                         st.badge_pen,
                         COLORREF(0x00FD_D27D),
                         st.scale,
                     );
+                    st.last_painted_rect = union_rects(Some((rx0, ry0, rx1, ry1)), Some(badge_rect))
+                        .and_then(|r| clamp_rect(r, st.img_w, st.img_h));
+                } else {
+                    let _ = BitBlt(
+                        st.back_dc,
+                        px0,
+                        py0,
+                        pw,
+                        ph,
+                        Some(st.dim_dc),
+                        px0,
+                        py0,
+                        SRCCOPY,
+                    );
+                    st.last_painted_rect = None;
                 }
-            }
-
-            if !st.dragging {
-                let hint_y = (16.0 * st.scale).round() as i32;
-                draw_pill(
+            } else {
+                let _ = BitBlt(
                     st.back_dc,
-                    st.font,
-                    "Drag to snip \u{00B7} Esc or Right-click to cancel",
-                    Some(st.img_w / 2),
-                    None,
-                    hint_y,
-                    st.img_w,
-                    st.pill_bg_brush,
-                    st.hint_pen,
-                    COLORREF(0x00F0_E8E2),
-                    st.scale,
+                    px0,
+                    py0,
+                    pw,
+                    ph,
+                    Some(st.dim_dc),
+                    px0,
+                    py0,
+                    SRCCOPY,
                 );
+                let back_dc = st.back_dc;
+                let font = st.font;
+                let bg_brush = st.pill_bg_brush;
+                let hint_pen = st.hint_pen;
+                let scale = st.scale;
+                let (hx, hy, _, _) = st.hint_rect;
+                draw_measured_pill(
+                    back_dc,
+                    font,
+                    &mut st.hint_pill,
+                    hx,
+                    hy,
+                    bg_brush,
+                    hint_pen,
+                    COLORREF(0x00F0_E8E2),
+                    scale,
+                );
+                st.last_painted_rect = Some(st.hint_rect);
             }
 
             let _ = BitBlt(
                 hdc,
-                0,
-                0,
-                st.img_w,
-                st.img_h,
-                st.back_dc,
-                0,
-                0,
+                px0,
+                py0,
+                pw,
+                ph,
+                Some(st.back_dc),
+                px0,
+                py0,
                 SRCCOPY,
             );
         }
@@ -471,7 +702,7 @@ mod win {
             WM_ERASEBKGND => LRESULT(1),
             WM_SETCURSOR => {
                 if !st.cursor.is_invalid() {
-                    let _ = SetCursor(st.cursor);
+                    let _ = SetCursor(Some(st.cursor));
                 }
                 LRESULT(1)
             }
@@ -489,7 +720,7 @@ mod win {
                 st.curr_x = cx;
                 st.curr_y = cy;
                 let _ = SetCapture(hwnd);
-                let _ = InvalidateRect(hwnd, None, false);
+                invalidate_pixel_rect(hwnd, st.last_painted_rect);
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
@@ -500,9 +731,30 @@ mod win {
                         st.img_w,
                         st.img_h,
                     );
+                    if cx == st.curr_x && cy == st.curr_y {
+                        return LRESULT(0);
+                    }
+                    let gap = (6.0 * st.scale).round() as i32;
+                    let prev_sel = selection_dirty_bounds(
+                        normalized_rect(st.start_x, st.start_y, st.curr_x, st.curr_y),
+                        st.max_badge_w,
+                        st.max_badge_h,
+                        st.img_w,
+                        st.img_h,
+                        gap,
+                    );
                     st.curr_x = cx;
                     st.curr_y = cy;
-                    let _ = InvalidateRect(hwnd, None, false);
+                    let next_sel = selection_dirty_bounds(
+                        normalized_rect(st.start_x, st.start_y, st.curr_x, st.curr_y),
+                        st.max_badge_w,
+                        st.max_badge_h,
+                        st.img_w,
+                        st.img_h,
+                        gap,
+                    );
+                    let dirty = union_rects(union_rects(st.last_painted_rect, prev_sel), next_sel);
+                    invalidate_pixel_rect(hwnd, dirty);
                 }
                 LRESULT(0)
             }
@@ -523,7 +775,10 @@ mod win {
                         st.selected = Some((rx0, ry0, rw, rh));
                         let _ = DestroyWindow(hwnd);
                     } else {
-                        let _ = InvalidateRect(hwnd, None, false);
+                        invalidate_pixel_rect(
+                            hwnd,
+                            union_rects(st.last_painted_rect, Some(st.hint_rect)),
+                        );
                     }
                 }
                 LRESULT(0)
@@ -539,7 +794,10 @@ mod win {
             WM_CAPTURECHANGED => {
                 if st.dragging {
                     st.dragging = false;
-                    let _ = InvalidateRect(hwnd, None, false);
+                    invalidate_pixel_rect(
+                        hwnd,
+                        union_rects(st.last_painted_rect, Some(st.hint_rect)),
+                    );
                 }
                 LRESULT(0)
             }
@@ -559,29 +817,29 @@ mod win {
         }
     }
 
-    pub fn cancel_active_snip() {
+    pub fn post_close_active_hwnd() {
         let raw = SNIP_HWND.load(Ordering::SeqCst);
         if raw != 0 {
             let hwnd = HWND(raw as *mut c_void);
             unsafe {
-                let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
         }
     }
 
-    pub fn open_snip_overlay(app: AppHandle, pending: PendingSnip) -> Result<(), String> {
-        cancel_active_snip();
-        for _ in 0..10 {
-            if SNIP_HWND.load(Ordering::SeqCst) == 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
+    pub fn open_snip_overlay(app: AppHandle, pending: PendingSnip, gen: u64) -> Result<(), String> {
+        let Some(guard) = SNIP_GATE.acquire_for_generation(
+            gen,
+            Duration::from_millis(500),
+            post_close_active_hwnd,
+        ) else {
+            return Ok(());
+        };
 
         std::thread::Builder::new()
             .name("mark-snip".into())
             .spawn(move || {
-                if let Err(err) = run_snip_loop(&app, pending) {
+                if let Err(err) = run_snip_loop(&app, pending, guard) {
                     crate::set_ui_error(&app, err);
                 }
             })
@@ -590,7 +848,16 @@ mod win {
         Ok(())
     }
 
-    fn run_snip_loop(app: &AppHandle, pending: PendingSnip) -> Result<(), String> {
+    fn run_snip_loop(
+        app: &AppHandle,
+        pending: PendingSnip,
+        guard: SnipGuard<'static>,
+    ) -> Result<(), String> {
+        if !guard.is_current() {
+            return Ok(());
+        }
+        let monitor_x = pending.monitor_x;
+        let monitor_y = pending.monitor_y;
         let img_w = pending.image.width() as i32;
         let img_h = pending.image.height() as i32;
         if img_w <= 0 || img_h <= 0 {
@@ -601,11 +868,9 @@ mod win {
             .checked_mul(img_h as usize)
             .and_then(|px| px.checked_mul(4))
             .ok_or_else(|| "snip dimensions overflow".to_string())?;
-        let rgba = pending.image.as_raw();
-        if rgba.len() < pixel_bytes {
+        if pending.image.as_raw().len() < pixel_bytes {
             return Err("captured monitor buffer smaller than image dimensions".into());
         }
-        let rgba = &rgba[..pixel_bytes];
         let scale = if pending.scale_factor.is_finite() && pending.scale_factor > 0.0 {
             pending.scale_factor
         } else {
@@ -618,7 +883,7 @@ mod win {
                 .into()
         };
 
-        let cursor = unsafe { LoadCursorW(HINSTANCE::default(), IDC_ARROW).unwrap_or_default() };
+        let cursor = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
 
         let mut state_box = unsafe {
             REGISTER_CLASS.call_once(|| {
@@ -647,15 +912,17 @@ mod win {
 
             let dim_slice = std::slice::from_raw_parts_mut(dim_ptr, pixel_bytes);
             let bright_slice = std::slice::from_raw_parts_mut(bright_ptr, pixel_bytes);
-            write_bgra_pair_into(rgba, bright_slice, dim_slice);
+            write_bgra_pair_into(&pending.image.as_raw()[..pixel_bytes], bright_slice, dim_slice);
+            // Drop the xcap RGBA buffer before allocating back_bmp so 4K snip peaks at 3 buffers instead of 4.
+            drop(pending);
 
-            let screen_dc = GetDC(HWND::default());
-            let back_dc = CreateCompatibleDC(screen_dc);
+            let screen_dc = GetDC(None);
+            let back_dc = CreateCompatibleDC(Some(screen_dc));
             let back_bmp = CreateCompatibleBitmap(screen_dc, img_w, img_h);
-            let _ = ReleaseDC(HWND::default(), screen_dc);
+            let _ = ReleaseDC(None, screen_dc);
             if back_dc.is_invalid() || back_bmp.is_invalid() {
                 if !back_bmp.is_invalid() {
-                    let _ = DeleteObject(back_bmp);
+                    let _ = DeleteObject(back_bmp.into());
                 }
                 if !back_dc.is_invalid() {
                     let _ = DeleteDC(back_dc);
@@ -664,7 +931,7 @@ mod win {
                 release_dib(dim_dc, dim_bmp, dim_old);
                 return Err("failed to create snip back buffer".into());
             }
-            let back_old = SelectObject(back_dc, back_bmp);
+            let back_old = SelectObject(back_dc, back_bmp.into());
 
             let font_px = (13.0 * scale).round() as i32;
             let font = CreateFontW(
@@ -676,10 +943,10 @@ mod win {
                 0,
                 0,
                 0,
-                1,
-                0,
-                0,
-                5,
+                FONT_CHARSET(1),
+                FONT_OUTPUT_PRECISION(0),
+                FONT_CLIP_PRECISION(0),
+                FONT_QUALITY(5),
                 0,
                 w!("Segoe UI"),
             );
@@ -689,6 +956,17 @@ mod win {
             let pill_bg_brush = CreateSolidBrush(COLORREF(0x0017_0602));
             let badge_pen = CreatePen(PS_SOLID, 1, COLORREF(0x00F8_BD38));
             let hint_pen = CreatePen(PS_SOLID, 1, COLORREF(0x0045_3528));
+
+            let hint_pill = measure_pill(
+                back_dc,
+                font,
+                "Drag to snip \u{00B7} Esc or Right-click to cancel",
+                scale,
+            );
+            let hint_y = (16.0 * scale).round() as i32;
+            let hint_x = (img_w / 2 - hint_pill.w / 2).clamp(0, (img_w - hint_pill.w).max(0));
+            let hint_rect = (hint_x, hint_y, hint_x + hint_pill.w, hint_y + hint_pill.h);
+            let max_badge = measure_pill(back_dc, font, "88888 \u{00D7} 88888 px", scale);
 
             Box::new(SnipState {
                 img_w,
@@ -700,6 +978,8 @@ mod win {
                 bright_dc,
                 bright_bmp,
                 bright_old,
+                bright_ptr: bright_ptr as *const u8,
+                pixel_bytes,
                 back_dc,
                 back_bmp,
                 back_old,
@@ -710,6 +990,11 @@ mod win {
                 pill_bg_brush,
                 badge_pen,
                 hint_pen,
+                hint_pill,
+                hint_rect,
+                max_badge_w: max_badge.w + 4,
+                max_badge_h: max_badge.h,
+                last_painted_rect: None,
                 dragging: false,
                 start_x: 0,
                 start_y: 0,
@@ -719,19 +1004,23 @@ mod win {
             })
         };
 
+        if !guard.is_current() {
+            return Ok(());
+        }
+
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
                 CLASS_NAME,
                 w!("Mark Snip"),
                 WS_POPUP,
-                pending.monitor_x,
-                pending.monitor_y,
+                monitor_x,
+                monitor_y,
                 img_w,
                 img_h,
-                HWND::default(),
-                HMENU::default(),
-                hinstance,
+                None,
+                None,
+                Some(hinstance),
                 None,
             )
             .map_err(|e| format!("CreateWindowExW snip failed: {e}"))?
@@ -743,6 +1032,17 @@ mod win {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
         }
         SNIP_HWND.store(hwnd_raw, Ordering::SeqCst);
+        if !guard.is_current() {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+                state_box = Box::from_raw(raw_ptr);
+            }
+            let _ = SNIP_HWND.compare_exchange(hwnd_raw, 0, Ordering::SeqCst, Ordering::SeqCst);
+            drop(state_box);
+            drop(guard);
+            return Ok(());
+        }
         register_snip_escape(app);
 
         unsafe {
@@ -750,9 +1050,9 @@ mod win {
             let flags = SWP_FRAMECHANGED | SWP_NOACTIVATE;
             let _ = SetWindowPos(
                 hwnd,
-                HWND_TOPMOST,
-                pending.monitor_x,
-                pending.monitor_y,
+                Some(HWND_TOPMOST),
+                monitor_x,
+                monitor_y,
                 img_w,
                 img_h,
                 flags,
@@ -760,9 +1060,9 @@ mod win {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(
                 hwnd,
-                HWND_TOPMOST,
-                pending.monitor_x,
-                pending.monitor_y,
+                Some(HWND_TOPMOST),
+                monitor_x,
+                monitor_y,
                 img_w,
                 img_h,
                 flags,
@@ -770,7 +1070,7 @@ mod win {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
 
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -787,17 +1087,28 @@ mod win {
         }
 
         let selected = state_box.selected.take();
-        drop(state_box);
-
-        if let Some((x, y, w, h)) = selected {
-            let b64 = capture::crop_pending_snip_to_base64(
-                &pending,
+        let maybe_rgb = if let Some((x, y, w, h)) = selected {
+            // Crop while bright_bmp is still alive, then release all GDI buffers and the snip gate before JPEG encoding.
+            let bright_bgra =
+                unsafe { std::slice::from_raw_parts(state_box.bright_ptr, state_box.pixel_bytes) };
+            Some(capture::crop_bgra_to_rgb(
+                bright_bgra,
+                img_w as u32,
+                img_h as u32,
                 x as f64,
                 y as f64,
                 w as f64,
                 h as f64,
-                Some(1.0),
-            )?;
+                1.0,
+            )?)
+        } else {
+            None
+        };
+        drop(state_box);
+        drop(guard);
+
+        if let Some(rgb) = maybe_rgb {
+            let b64 = capture::encode_rgb_to_jpeg_base64(rgb)?;
             ai::start_stateless_stream(app.clone(), b64);
         }
         Ok(())
@@ -808,14 +1119,14 @@ mod win {
 mod win {
     use super::*;
 
-    pub fn cancel_active_snip() {}
+    pub fn post_close_active_hwnd() {}
 
-    pub fn open_snip_overlay(_app: AppHandle, _pending: PendingSnip) -> Result<(), String> {
+    pub fn open_snip_overlay(_app: AppHandle, _pending: PendingSnip, _gen: u64) -> Result<(), String> {
         Err("native region snip is only supported on Windows".into())
     }
 }
 
-pub use win::{cancel_active_snip, open_snip_overlay};
+pub use win::open_snip_overlay;
 
 #[cfg(test)]
 mod tests {
@@ -870,5 +1181,161 @@ mod tests {
             place_badge_origin(1890, 200, 400, 90, 24, 1920, 1080, 6),
             (1824, 170)
         );
+    }
+
+    #[test]
+    fn dirty_rect_helpers_clamp_intersect_and_union_selection_with_badge() {
+        assert_eq!(clamp_rect((-10, -5, 2000, 1200), 1920, 1080), Some((0, 0, 1920, 1080)));
+        assert_eq!(clamp_rect((10, 10, 10, 50), 1920, 1080), None);
+        assert_eq!(
+            intersect_rect((10, 10, 100, 100), (50, 60, 150, 120)),
+            Some((50, 60, 100, 100))
+        );
+        assert_eq!(intersect_rect((0, 0, 10, 10), (10, 0, 20, 10)), None);
+        assert_eq!(union_rects(None, None), None);
+        assert_eq!(
+            union_rects(Some((10, 20, 30, 40)), Some((5, 25, 50, 35))),
+            Some((5, 20, 50, 40))
+        );
+
+        // Empty selection produces no dirty bounds.
+        assert_eq!(selection_dirty_bounds((100, 100, 100, 200), 90, 24, 1920, 1080, 6), None);
+
+        // Normal: badge sits above top-left corner (y = 170..194).
+        let normal = selection_dirty_bounds((100, 200, 400, 350), 90, 24, 1920, 1080, 6);
+        assert_eq!(normal, Some((100, 170, 400, 350)));
+
+        // Top-edge flip: badge moves below selection (y = 206..230).
+        let top_flip = selection_dirty_bounds((100, 10, 300, 200), 90, 24, 1920, 1080, 6);
+        assert_eq!(top_flip, Some((100, 10, 300, 230)));
+
+        // Right-edge clamp: badge shifts left to stay inside monitor width (1824 + 90 = 1914).
+        let right_edge = selection_dirty_bounds((1890, 200, 1910, 300), 90, 24, 1920, 1080, 6);
+        assert_eq!(right_edge, Some((1824, 170, 1914, 300)));
+
+        // Union of previous and current drag rects covers both.
+        assert_eq!(union_rects(normal, top_flip), Some((100, 10, 400, 350)));
+    }
+
+    #[test]
+    fn snip_gate_serializes_concurrent_sessions_and_drops_stale_generations() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        let gate = Arc::new(SnipGate::new());
+        let g1 = gate.next_generation();
+        let guard1 = gate
+            .acquire_for_generation(g1, Duration::from_millis(50), || {})
+            .expect("first generation acquires");
+        assert!(guard1.is_current());
+        assert!(gate.is_active());
+
+        // Timeout while active returns None without clearing active flag.
+        let g2 = gate.next_generation();
+        assert!(!guard1.is_current());
+        assert!(gate
+            .acquire_for_generation(g2, Duration::from_millis(20), || {})
+            .is_none());
+        assert!(gate.is_active());
+
+        // Superseded generation aborts immediately without waiting.
+        let g3 = gate.next_generation();
+        let mut waited = false;
+        assert!(gate
+            .acquire_for_generation(g2, Duration::from_millis(50), || waited = true)
+            .is_none());
+        assert!(!waited);
+
+        // Dropping guard1 allows g3 to acquire.
+        drop(guard1);
+        assert!(!gate.is_active());
+        let guard3 = gate
+            .acquire_for_generation(g3, Duration::from_millis(50), || {})
+            .expect("latest generation acquires after drop");
+        assert!(guard3.is_current());
+
+        // cancel() marks the active guard non-current.
+        gate.cancel();
+        assert!(!guard3.is_current());
+        drop(guard3);
+
+        // Concurrent threads racing on fresh generations never overlap.
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let gate = Arc::clone(&gate);
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            handles.push(std::thread::spawn(move || {
+                let g = gate.next_generation();
+                if let Some(_guard) =
+                    gate.acquire_for_generation(g, Duration::from_millis(200), || {})
+                {
+                    let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                    max_in_flight.fetch_max(cur, Ordering::SeqCst);
+                    std::thread::sleep(Duration::from_millis(10));
+                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(max_in_flight.load(Ordering::SeqCst) <= 1);
+        assert!(!gate.is_active());
+    }
+
+    #[test]
+    fn write_bgra_pair_into_roundtrips_through_bgra_rect_to_rgb() {
+        let mut rgba = image::RgbaImage::new(4, 3);
+        for y in 0..3 {
+            for x in 0..4 {
+                rgba.put_pixel(
+                    x,
+                    y,
+                    image::Rgba([(x * 50) as u8, (y * 80 + 15) as u8, (250 - x * 40) as u8, 255]),
+                );
+            }
+        }
+        let (bright, _dim) = rgba_to_bgra_pair(rgba.as_raw());
+        let roundtrip = capture::bgra_rect_to_rgb(&bright, 4, 3, 1, 1, 2, 2);
+        let expected = capture::rgba_rect_to_rgb(&rgba, 1, 1, 2, 2);
+        assert_eq!(roundtrip, expected);
+    }
+
+    #[test]
+    fn subtract_rect_partitions_outer_without_overlap() {
+        let area = |r: PixelRect| (r.2 - r.0) as i64 * (r.3 - r.1) as i64;
+
+        let outer = (10, 20, 110, 120);
+        let hole = (30, 40, 80, 90);
+        let strips: Vec<_> = subtract_rect(outer, hole).into_iter().flatten().collect();
+        assert_eq!(strips.len(), 4);
+        assert_eq!(
+            strips.iter().copied().map(area).sum::<i64>(),
+            area(outer) - area(hole)
+        );
+        for (i, &a) in strips.iter().enumerate() {
+            assert_eq!(intersect_rect(a, hole), None);
+            for &b in &strips[i + 1..] {
+                assert_eq!(intersect_rect(a, b), None);
+            }
+        }
+
+        // Edge-touching hole yields 2 strips.
+        let edge_strips: Vec<_> = subtract_rect(outer, (10, 20, 60, 70))
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(edge_strips.len(), 2);
+        assert_eq!(
+            edge_strips.iter().copied().map(area).sum::<i64>(),
+            area(outer) - area((10, 20, 60, 70))
+        );
+
+        // Full-cover hole yields zero strips; disjoint hole returns outer unchanged.
+        assert!(subtract_rect(outer, outer).into_iter().all(|r| r.is_none()));
+        assert_eq!(subtract_rect(outer, (200, 200, 250, 250)), [Some(outer), None, None, None]);
     }
 }
