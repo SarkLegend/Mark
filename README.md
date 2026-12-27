@@ -6,21 +6,25 @@
 [![Win32 + Direct2D](https://img.shields.io/badge/UI-Win32%20%2B%20Direct2D-0078D6.svg)](#architecture)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6.svg)](#requirements)
 [![WebView2 / Node](https://img.shields.io/badge/WebView2%20%2F%20Node-Zero-2ea44f.svg)](#architecture)
-[![Portable Binary](https://img.shields.io/badge/Single%20Binary-3.01%20MiB-1f6feb.svg)](#quick-start)
+[![Portable Binary](https://img.shields.io/badge/Single%20Binary-3.14%20MiB-1f6feb.svg)](#quick-start)
+[![Version](https://img.shields.io/badge/Version-v0.4.0-blue.svg)](#quick-start)
 
-Mark captures your active monitor or a selected screen region directly into RAM, streams a single-turn Markdown answer from an OpenAI-compatible vision API, and renders it inside a single-process always-on-top overlay excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`).
+Mark captures your active monitor, a selected screen region, or clipboard text directly into RAM, streams Markdown answers from an OpenAI-compatible vision API, supports follow-up Q&A and prompt presets, and renders inside a single-process always-on-top overlay excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`).
 
 ---
 
 ## Key Features
 
-- **Single-Process Native Win32 Overlay** — Zero Tauri, zero WebView2, zero Node/npm/JS. Renders with software Direct2D (`ID2D1DCRenderTarget`) + DirectWrite grayscale antialiasing, cached Markdown/code/input layouts, borrowed formats and brushes, reusable UTF-16 scratch buffers, and single-pass pre-draw scroll sync via `UpdateLayeredWindow(ULW_ALPHA)` in a 3.01 MiB binary (3,156,992 bytes), ~8.7 MiB idle private working set (~31.8 MiB total working set with shared Windows DLLs, ~15.2 MiB private commit, measured 3 s after launch), and 1 process.
+- **Single-Process Native Win32 Overlay** — Zero Tauri, zero WebView2, zero Node/npm/JS. Renders with software Direct2D (`ID2D1DCRenderTarget`) + DirectWrite grayscale antialiasing, cached Markdown/code/input layouts, single-layout chip measurement, reused hit/field buffers, borrowed formats and brushes, reusable UTF-16 scratch buffers, and single-pass pre-draw scroll sync via `UpdateLayeredWindow(ULW_ALPHA)` in a 3.14 MiB binary (3,294,208 bytes, v0.4.0) and 1 process.
 - **Win32 Stealth & Capture Exclusion** — Applies `WDA_EXCLUDEFROMCAPTURE` (`0x11`) before and after every `SW_SHOWNOACTIVATE` transition and on `WM_DPICHANGED`. Stealth sets `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT` and clears `WS_EX_APPWINDOW`; Interactive toggles only `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`.
 - **Hideable System Tray** — Native `Shell_NotifyIconW` notification-area icon (`Show / Hide`, `Toggle Stealth / Interactive`, `Hide Tray Icon`, `Quit`) with `TaskbarCreated` recovery. Toggle with `Ctrl+Alt+T` without unregistering global hotkeys.
 - **Native Win32 Region Snip** — Dedicated `mark-snip` GDI thread renders dual bright/dimmed 32bpp DIBs (`MarkNativeSnipOverlay`) with `SnipGate`/`SnipGuard` serialization, bright-DIB cropping, zero-overdraw `subtract_rect` blits, multi-monitor negative-coordinate & mixed-DPI handling, and instant `Esc` / right-click cancellation.
-- **Stateless Vision Streaming** — Fused fixed-point box-area downscale to max width `1600`px, JPEG quality `85`, `Arc<String>` base64 strictly in RAM (zeroized on Clear/replace). Direct `serde_json::to_writer` streaming JSON serialization avoids intermediate `Value` and data-URI copies (no `reqwest/json` feature), and shared pooled `reqwest` clients run on a single `current_thread` `tokio` worker thread with an `O(N)` UTF-8-safe shrinking `SseByteParser` (`1 MiB` line cap, shrinks after oversized split lines, EOF non-SSE JSON fallback, `64 KiB` error body cap).
+- **Smart PNG/JPEG Capture & RAM Zeroization** — Fused fixed-point box-area downscale to max width `1600` px. Region snips up to `600,000` px encode as lossless PNG when `<= 256 KiB` (otherwise JPEG Q92 up to `1,000,000` px or Q85 above); full-monitor captures encode as JPEG Q85 strictly in RAM. Captures, raw snip `PendingSnip` buffers, snip DIBs, plaintext API keys, and streamed/history answers are zeroized on clear, replace, or drop.
+- **Analyze Clipboard, Follow-up Q&A & History Ring** — Analyze copied text directly with `Ctrl+Alt+V` using the active system prompt preset, ask follow-up questions from the Interactive bottom bar (preserving the active screenshot or falling back to the current text answer in history), and browse up to 5 recent in-RAM answers via `‹ n/m ›` navigation in the header.
+- **Prompt Presets & Text Scale** — Built-in **Default**, **Concise**, **Code / Solve**, **Translate**, and **Explain Error** presets with header quick-cycle, Settings dropdown/editor, and a live **Text Scale** slider (`85%–130%`) for Markdown, code, table, and math typography.
+- **Vision Streaming & SSE Parser** — Direct `serde_json::to_writer` streaming JSON serialization avoids intermediate `Value` and data-URI copies (no `reqwest/json` feature), and shared pooled `reqwest` clients run on a single `current_thread` `tokio` worker thread with an `O(N)` UTF-8-safe shrinking `SseByteParser` (`1 MiB` line cap, shrinks after oversized split lines, EOF non-SSE JSON fallback, `64 KiB` error body cap, mid-stream partial answer preservation with clean Copy All).
 - **Native Markdown AST, Syntax Highlighting & Pretty Math** — Parses GFM Markdown into a structured AST (`pulldown-cmark` 0.13, no HTML renderer) with lazy-loaded `syntect` 5 using a built-in minimal `base16-ocean.dark` theme (drops `default-themes`), `Arc<[Vec<CodeSpan>]>` incremental highlight cache, Copy buttons per code block, clickable validated links, and pure-Rust TeX-to-Unicode math (`Cambria Math` + centered stacked simple fractions).
-- **Multi-Provider & Reasoning Effort Control** — Presets for **Hexide**, **eide.pro**, **CoArena**, and **Custom** OpenAI-compatible endpoints, `/models` discovery with filterable dropdown, `(text only)` tags when `capabilities.vision` is explicitly `false`, remembered last model & `reasoning_effort` per provider, persisted window geometry, opacity slider (`0.40..=0.95`), and collapsible 9-hotkey recorder.
+- **Multi-Provider, Keyboard Navigation & Polish** — Presets for **Hexide**, **eide.pro**, **CoArena**, and **Custom** OpenAI-compatible endpoints, `/models` discovery with filterable dropdown, `(text only)` vision tags when `capabilities.vision` is explicitly `false`, remembered last model & `reasoning_effort` per provider, persisted window geometry, opacity slider (`0.40..=0.95`), collapsible 10-hotkey recorder, full Settings keyboard navigation (`Tab` / `Shift+Tab` / `Ctrl+S` / dropdown arrows + Enter), and polished Empty/Loading/Error cards with **Copy** error and **Dismiss** actions.
 - **Portable & Credential-Isolated** — Compiles into a single standalone `Mark.exe` (`opt-level = "s"`, fat LTO, stripped symbols, `panic = "abort"`). `settings.json` stays portable next to the executable while API keys live exclusively in Windows Credential Manager.
 
 ---
@@ -39,6 +43,7 @@ All hotkeys can be customized in **Settings** (validated for syntax, bare-key ru
 | `Ctrl+Alt+Up` / `Down` | Scroll overlay content up / down (repeats while held) |
 | `Ctrl+Alt+X` | Cancel active snip or AI stream and clear output (zeroizes capture RAM) |
 | `Ctrl+Alt+C` | Copy last answer Markdown to clipboard (works in Stealth mode) |
+| `Ctrl+Alt+V` | Analyze clipboard text with active system prompt preset |
 
 ---
 
@@ -73,7 +78,7 @@ cargo check --manifest-path C:\Mark\Cargo.toml
 # Lint check (expect 0 errors, 0 warnings)
 cargo clippy --manifest-path C:\Mark\Cargo.toml --all-targets -- -D warnings
 
-# Run unit tests (70 tests)
+# Run unit tests (101 tests)
 cargo test --manifest-path C:\Mark\Cargo.toml
 
 # Build optimized standalone release binary
@@ -99,17 +104,17 @@ C:\Mark
     ├── hotkeys.rs     # Win32 RegisterHotKey manager, validation, fallback, recorder map
     ├── tray.rs        # Shell_NotifyIconW tray icon + popup menu + TaskbarCreated
     ├── snip.rs        # Native GDI region snip overlay (MarkNativeSnipOverlay)
-    ├── capture.rs     # Multi-monitor capture, fused fixed-point box-area downscale
-    ├── ai.rs          # Pooled reqwest clients, direct JSON writer, shrinking SSE parser
+    ├── capture.rs     # Multi-monitor capture, fused downscale, smart PNG/JPEG, PendingSnip zeroize
+    ├── ai.rs          # Pooled reqwest clients, UserInput streaming, ZeroizeString, shrinking SSE parser
     ├── markdown.rs    # pulldown-cmark AST + built-in base16-ocean.dark + Arc highlight cache
-    ├── ui_state.rs    # View state machine, TextFieldState, ScrollState, HitRegion
-    ├── render.rs      # Software Direct2D/DirectWrite + cached layouts renderer
-    └── settings.rs    # Portable atomic settings.json + Windows Credential Manager
+    ├── ui_state.rs    # View state machine, TextFieldState, ScrollState, SettingsFormState, HitRegion
+    ├── render.rs      # Software Direct2D/DirectWrite + cached layouts + text scale renderer
+    └── settings.rs    # Portable atomic settings.json (presets, profiles, fontScale) + Credential Manager
 ```
 
 ### Security & Privacy Invariants
 
-- **RAM-only captures:** Screenshots are never written to disk; clearing output zeroizes the in-RAM base64 capture buffer.
+- **RAM-only captures & zeroization:** Screenshots are never written to disk. Clearing output or dropping `PendingSnip`, snip DIBs, `SettingsFormState`, `HistoryRing`, or `ZeroizeString` guards wipes capture pixels, API keys, and answers from RAM.
 - **Credential isolation:** API keys are stored per provider in Windows Credential Manager (`mark-ai-overlay`) and never written to `settings.json`. `ApiKeyAction` preserves existing keys when untouched or when Credential Manager reads fail.
 - **Input & URL hardening:** Raw Markdown HTML stays literal text, unsafe link schemes are stripped, external links (`explorer.exe`) and provider Base URLs allow only valid `http://`/`https://` URLs, and `Local\MarkOverlaySingleInstance` enforces a single running instance.
 - **Zero idle timers:** Animation, caret, and feedback timers are killed immediately when inactive.

@@ -1,8 +1,9 @@
 [package]
 name = "mark"
-version = "0.3.2"
+version = "0.4.0"
 description = "Portable Windows stealth AI overlay"
 authors = ["Mark"]
+repository = "https://github.com/SarkLegend/Mark"
 edition = "2021"
 
 [lib]
@@ -18,7 +19,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt"] }
 reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
 xcap = "0.8"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 base64 = "0.22"
 keyring = { version = "3", features = ["windows-native"] }
 pulldown-cmark = { version = "0.13", default-features = false }

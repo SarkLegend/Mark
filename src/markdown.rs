@@ -1004,7 +1004,6 @@ enum Container {
         alignments: Vec<TableAlign>,
         headers: Vec<Vec<InlineRun>>,
         rows: Vec<Vec<Vec<InlineRun>>>,
-        in_head: bool,
         cur_row: Vec<Vec<InlineRun>>,
         cur_cell: Option<Vec<InlineRun>>,
     },
@@ -1205,7 +1204,6 @@ fn parse_markdown_impl(input: &str, mut cache: Option<&mut HighlightCache>) -> M
                     alignments,
                     headers: Vec::new(),
                     rows: Vec::new(),
-                    in_head: false,
                     cur_row: Vec::new(),
                     cur_cell: None,
                 });
@@ -1229,24 +1227,16 @@ fn parse_markdown_impl(input: &str, mut cache: Option<&mut HighlightCache>) -> M
                 }
             }
             Event::Start(Tag::TableHead) => {
-                if let Some(Container::Table {
-                    in_head, cur_row, ..
-                }) = stack.last_mut()
-                {
-                    *in_head = true;
+                if let Some(Container::Table { cur_row, .. }) = stack.last_mut() {
                     cur_row.clear();
                 }
             }
             Event::End(TagEnd::TableHead) => {
                 if let Some(Container::Table {
-                    in_head,
-                    headers,
-                    cur_row,
-                    ..
+                    headers, cur_row, ..
                 }) = stack.last_mut()
                 {
                     *headers = std::mem::take(cur_row);
-                    *in_head = false;
                 }
             }
             Event::Start(Tag::TableRow) => {

@@ -21,6 +21,9 @@ pub const DEFAULT_BASE_URL: &str = HEXIDE_BASE_URL;
 pub const DEFAULT_MODEL: &str = HEXIDE_DEFAULT_MODEL;
 pub const DEFAULT_REASONING_EFFORT: &str = "default";
 pub const DEFAULT_SYSTEM_PROMPT: &str = "You are a concise, accurate visual assistant. Analyze the screenshot and provide a direct, well-structured Markdown answer with KaTeX math and fenced code blocks where appropriate.";
+pub const DEFAULT_FONT_SCALE: f64 = 1.0;
+pub const MIN_FONT_SCALE: f64 = 0.85;
+pub const MAX_FONT_SCALE: f64 = 1.30;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -140,6 +143,10 @@ pub const HOTKEY_SPECS: &[HotkeySpec] = &[
         key: "copyAll",
         label: "Copy Last Answer",
     },
+    HotkeySpec {
+        key: "analyzeClipboard",
+        label: "Analyze Clipboard",
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -154,6 +161,7 @@ pub struct HotkeyConfig {
     pub cancel_clear: String,
     pub toggle_tray: String,
     pub copy_all: String,
+    pub analyze_clipboard: String,
 }
 
 impl Default for HotkeyConfig {
@@ -168,7 +176,52 @@ impl Default for HotkeyConfig {
             cancel_clear: "Ctrl+Alt+X".into(),
             toggle_tray: "Ctrl+Alt+T".into(),
             copy_all: "Ctrl+Alt+C".into(),
+            analyze_clipboard: "Ctrl+Alt+V".into(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PromptPreset {
+    pub name: String,
+    pub prompt: String,
+}
+
+pub const DEFAULT_PRESETS: &[(&str, &str)] = &[
+    (
+        "Concise",
+        "Answer as briefly as possible: the direct answer first, then at most a few short bullet points. Use Markdown.",
+    ),
+    (
+        "Code / Solve",
+        "Solve the problem shown. Give the final answer or working code first (fenced code blocks, KaTeX for math), then a short explanation.",
+    ),
+    (
+        "Translate",
+        "Translate the content into English; if it is already English, translate it into Russian. Output only the translation, preserving formatting.",
+    ),
+    (
+        "Explain Error",
+        "Explain the error or stack trace: the root cause first, then the exact fix as concrete steps or a code patch. Be concise.",
+    ),
+];
+
+pub fn default_prompt_presets() -> Vec<PromptPreset> {
+    DEFAULT_PRESETS
+        .iter()
+        .map(|(name, prompt)| PromptPreset {
+            name: (*name).into(),
+            prompt: (*prompt).into(),
+        })
+        .collect()
+}
+
+pub fn next_preset_index(cur: Option<usize>, count: usize) -> Option<usize> {
+    match cur {
+        None if count > 0 => Some(0),
+        Some(i) if i + 1 < count => Some(i + 1),
+        _ => None,
     }
 }
 
@@ -197,11 +250,16 @@ pub struct Settings {
     pub reasoning_effort: String,
     pub system_prompt: String,
     pub opacity: f64,
+    pub font_scale: f64,
     pub hotkeys: HotkeyConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowBounds>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub provider_profiles: HashMap<String, ProviderProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_presets: Vec<PromptPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_preset: Option<usize>,
 }
 
 impl Default for Settings {
@@ -213,10 +271,61 @@ impl Default for Settings {
             reasoning_effort: DEFAULT_REASONING_EFFORT.into(),
             system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
             opacity: 0.82,
+            font_scale: DEFAULT_FONT_SCALE,
             hotkeys: HotkeyConfig::default(),
             window: None,
             provider_profiles: HashMap::new(),
+            prompt_presets: Vec::new(),
+            active_preset: None,
         }
+    }
+}
+
+impl Settings {
+    pub fn preset_count(&self) -> usize {
+        if self.prompt_presets.is_empty() {
+            DEFAULT_PRESETS.len()
+        } else {
+            self.prompt_presets.len()
+        }
+    }
+
+    pub fn preset_at(&self, i: usize) -> Option<(&str, &str)> {
+        if self.prompt_presets.is_empty() {
+            DEFAULT_PRESETS.get(i).copied()
+        } else {
+            self.prompt_presets
+                .get(i)
+                .map(|p| (p.name.as_str(), p.prompt.as_str()))
+        }
+    }
+
+    pub fn active_preset_name(&self) -> &str {
+        self.active_preset
+            .and_then(|i| self.preset_at(i))
+            .map_or("Default", |(name, _)| name)
+    }
+
+    pub fn active_system_prompt(&self) -> &str {
+        self.active_preset
+            .and_then(|i| self.preset_at(i))
+            .map_or(self.system_prompt.as_str(), |(_, prompt)| prompt)
+    }
+}
+
+fn normalize_prompt_presets(s: &mut Settings) {
+    s.prompt_presets.retain_mut(|p| {
+        let name = p.name.trim();
+        if name.is_empty() || p.prompt.trim().is_empty() {
+            return false;
+        }
+        if name.len() != p.name.len() {
+            p.name = name.to_string();
+        }
+        true
+    });
+    if s.active_preset.is_some_and(|i| i >= s.preset_count()) {
+        s.active_preset = None;
     }
 }
 
@@ -595,6 +704,13 @@ pub fn clamp_opacity(value: f64) -> f64 {
     value.clamp(0.40, 0.95)
 }
 
+pub fn clamp_font_scale(value: f64) -> f64 {
+    if !value.is_finite() {
+        return DEFAULT_FONT_SCALE;
+    }
+    value.clamp(MIN_FONT_SCALE, MAX_FONT_SCALE)
+}
+
 pub fn settings_path() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let parent = exe
@@ -644,8 +760,10 @@ pub fn load_from_path(path: &Path) -> Settings {
         def_model.into()
     };
     parsed.opacity = clamp_opacity(parsed.opacity);
+    parsed.font_scale = clamp_font_scale(parsed.font_scale);
     parsed.reasoning_effort = normalize_reasoning_effort(&parsed.reasoning_effort);
     parsed.provider_profiles = normalize_provider_profiles(parsed.provider_profiles);
+    normalize_prompt_presets(&mut parsed);
     parsed
 }
 
@@ -654,8 +772,10 @@ pub fn save_to_path(path: &Path, settings: &Settings) -> Result<Settings, String
     normalized.provider = normalize_provider(&normalized.provider);
     let (def_url, def_model) = provider_defaults(&normalized.provider);
     normalized.opacity = clamp_opacity(normalized.opacity);
+    normalized.font_scale = clamp_font_scale(normalized.font_scale);
     normalized.reasoning_effort = normalize_reasoning_effort(&normalized.reasoning_effort);
     normalized.provider_profiles = normalize_provider_profiles(normalized.provider_profiles);
+    normalize_prompt_presets(&mut normalized);
     normalized.base_url = normalized.base_url.trim().trim_end_matches('/').to_string();
     if normalized.base_url.is_empty() {
         if def_url.is_empty() {
@@ -790,6 +910,7 @@ mod tests {
             reasoning_effort: "XHIGH".into(),
             system_prompt: "Short".into(),
             opacity: 0.1,
+            font_scale: 0.5,
             hotkeys: HotkeyConfig::default(),
             window: Some(WindowBounds {
                 x: -100,
@@ -798,14 +919,18 @@ mod tests {
                 height: 620,
             }),
             provider_profiles: HashMap::new(),
+            prompt_presets: Vec::new(),
+            active_preset: None,
         };
         let saved = save_to_path(&path, &input).unwrap();
         assert_eq!(saved.provider, "eide");
         assert_eq!(saved.opacity, 0.40);
+        assert_eq!(saved.font_scale, MIN_FONT_SCALE);
         assert_eq!(saved.base_url, "https://api.eide.pro/v1");
         assert_eq!(saved.reasoning_effort, "xhigh");
         assert_eq!(saved.hotkeys.toggle_tray, "Ctrl+Alt+T");
         assert_eq!(saved.hotkeys.copy_all, "Ctrl+Alt+C");
+        assert_eq!(saved.hotkeys.analyze_clipboard, "Ctrl+Alt+V");
         assert_eq!(
             saved.window,
             Some(WindowBounds {
@@ -844,6 +969,7 @@ mod tests {
                 base_url: String::new(),
                 model: String::new(),
                 opacity: 1.5,
+                font_scale: 2.0,
                 reasoning_effort: "invalid".into(),
                 ..saved
             },
@@ -853,6 +979,7 @@ mod tests {
         assert_eq!(coarena.base_url, COARENA_BASE_URL);
         assert_eq!(coarena.model, COARENA_DEFAULT_MODEL);
         assert_eq!(coarena.opacity, 0.95);
+        assert_eq!(coarena.font_scale, MAX_FONT_SCALE);
         assert_eq!(coarena.reasoning_effort, "default");
 
         let _ = fs::remove_dir_all(&dir);
@@ -865,6 +992,7 @@ mod tests {
         fs::write(&path, r#"{"opacity": 0.65}"#).unwrap();
         let loaded = load_from_path(&path);
         assert_eq!(loaded.opacity, 0.65);
+        assert_eq!(loaded.font_scale, DEFAULT_FONT_SCALE);
         assert_eq!(loaded.provider, "hexide");
         assert_eq!(loaded.base_url, "https://gateway.hexide.fun/v1");
         assert_eq!(loaded.model, "deepseek-v4.1-flash-1214");
@@ -925,7 +1053,7 @@ mod tests {
         assert!(!empty_pref.from_api);
         assert_eq!(empty_pref.selected, "default");
         assert_eq!(PROVIDERS.len(), 4);
-        assert_eq!(HOTKEY_SPECS.len(), 9);
+        assert_eq!(HOTKEY_SPECS.len(), 10);
         assert_eq!(provider_display_name("custom"), "Custom provider");
         assert_eq!(provider_spec("custom").label, "Custom");
     }
@@ -1369,6 +1497,125 @@ mod tests {
             })
         );
         assert_eq!(load_from_path(&path).provider_profiles, saved.provider_profiles);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_presets_fall_back_and_cycle() {
+        let dir = temp_dir("presets-fallback");
+        let path = dir.join("settings.json");
+        fs::write(&path, r#"{"systemPrompt":"legacy base"}"#).unwrap();
+
+        let mut loaded = load_from_path(&path);
+        assert!(loaded.prompt_presets.is_empty());
+        assert_eq!(loaded.active_preset, None);
+        assert_eq!(loaded.preset_count(), 4);
+        assert_eq!(loaded.active_preset_name(), "Default");
+        assert_eq!(loaded.active_system_prompt(), "legacy base");
+
+        loaded.active_preset = Some(1);
+        assert_eq!(loaded.active_preset_name(), DEFAULT_PRESETS[1].0);
+        assert_eq!(loaded.active_system_prompt(), DEFAULT_PRESETS[1].1);
+
+        let mut cur = None;
+        let mut seq = Vec::new();
+        for _ in 0..5 {
+            cur = next_preset_index(cur, loaded.preset_count());
+            seq.push(cur);
+        }
+        assert_eq!(seq, vec![Some(0), Some(1), Some(2), Some(3), None]);
+        assert_eq!(next_preset_index(None, 0), None);
+        assert_eq!(next_preset_index(Some(0), 0), None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompt_presets_roundtrip_normalize_and_stay_out_of_json_when_default() {
+        let dir = temp_dir("presets-roundtrip");
+        let path = dir.join("settings.json");
+
+        let s1 = Settings {
+            prompt_presets: vec![
+                PromptPreset {
+                    name: " A ".into(),
+                    prompt: "pa".into(),
+                },
+                PromptPreset {
+                    name: "   ".into(),
+                    prompt: "x".into(),
+                },
+                PromptPreset {
+                    name: "B".into(),
+                    prompt: "  ".into(),
+                },
+            ],
+            active_preset: Some(5),
+            ..Default::default()
+        };
+        let saved1 = save_to_path(&path, &s1).unwrap();
+        assert_eq!(
+            saved1.prompt_presets,
+            vec![PromptPreset {
+                name: "A".into(),
+                prompt: "pa".into(),
+            }]
+        );
+        assert_eq!(saved1.active_preset, None);
+
+        let s2 = Settings {
+            prompt_presets: vec![
+                PromptPreset {
+                    name: "A".into(),
+                    prompt: "pa".into(),
+                },
+                PromptPreset {
+                    name: "B".into(),
+                    prompt: "pb".into(),
+                },
+            ],
+            active_preset: Some(1),
+            ..Default::default()
+        };
+        save_to_path(&path, &s2).unwrap();
+        let loaded2 = load_from_path(&path);
+        assert_eq!(loaded2.active_preset, Some(1));
+        assert_eq!(loaded2.active_system_prompt(), "pb");
+
+        save_to_path(&path, &Settings::default()).unwrap();
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("promptPresets"));
+        assert!(!raw.contains("activePreset"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn font_scale_clamp_and_roundtrip() {
+        assert_eq!(clamp_font_scale(f64::NAN), DEFAULT_FONT_SCALE);
+        assert_eq!(clamp_font_scale(f64::INFINITY), DEFAULT_FONT_SCALE);
+        assert_eq!(clamp_font_scale(f64::NEG_INFINITY), DEFAULT_FONT_SCALE);
+        assert_eq!(clamp_font_scale(0.1), MIN_FONT_SCALE);
+        assert_eq!(clamp_font_scale(2.5), MAX_FONT_SCALE);
+        assert_eq!(clamp_font_scale(1.15), 1.15);
+
+        let dir = temp_dir("font-scale");
+        let path = dir.join("settings.json");
+        let saved = save_to_path(
+            &path,
+            &Settings {
+                font_scale: 1.15,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.font_scale, 1.15);
+        let raw = fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("\"fontScale\": 1.15"));
+        assert_eq!(load_from_path(&path).font_scale, 1.15);
+
+        fs::write(&path, r#"{"fontScale": 9.9}"#).unwrap();
+        assert_eq!(load_from_path(&path).font_scale, MAX_FONT_SCALE);
         let _ = fs::remove_dir_all(&dir);
     }
 }

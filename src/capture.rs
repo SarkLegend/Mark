@@ -1,19 +1,30 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
 use image::{RgbImage, RgbaImage};
 use std::io::Cursor;
 use xcap::Monitor;
 
 const MAX_SEND_WIDTH: u32 = 1600;
 const JPEG_QUALITY: u8 = 85;
+const SNIP_COMPACT_JPEG_QUALITY: u8 = 92;
+const SNIP_PNG_MAX_PIXELS: u64 = 600_000;
+const SNIP_PNG_MAX_BYTES: usize = 256 * 1024;
+const SNIP_COMPACT_JPEG_MAX_PIXELS: u64 = 1_000_000;
 const MIN_SNIP_PX: f64 = 5.0;
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PendingSnip {
     pub image: RgbaImage,
     pub monitor_x: i32,
     pub monitor_y: i32,
     pub scale_factor: f64,
+}
+
+impl Drop for PendingSnip {
+    fn drop(&mut self) {
+        crate::core::zeroize_bytes(&mut self.image);
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -334,13 +345,73 @@ pub fn bgra_rect_to_rgb(
     )
 }
 
-pub fn encode_rgb_to_jpeg_base64(rgb: RgbImage) -> Result<String, String> {
+pub fn should_try_snip_png(pixels: u64) -> bool {
+    pixels > 0 && pixels <= SNIP_PNG_MAX_PIXELS
+}
+
+pub fn snip_jpeg_quality(pixels: u64) -> u8 {
+    if pixels <= SNIP_COMPACT_JPEG_MAX_PIXELS {
+        SNIP_COMPACT_JPEG_QUALITY
+    } else {
+        JPEG_QUALITY
+    }
+}
+
+fn zeroize_rgb_image(rgb: RgbImage) {
+    let mut raw = rgb.into_raw();
+    crate::core::zeroize_bytes(&mut raw);
+}
+
+fn encode_bytes_to_base64_zeroizing(mut bytes: Vec<u8>) -> String {
+    let b64 = STANDARD.encode(&bytes);
+    crate::core::zeroize_bytes(&mut bytes);
+    b64
+}
+
+fn encode_rgb_to_jpeg_bytes(rgb: &RgbImage, quality: u8) -> Result<Vec<u8>, String> {
     let mut out = Cursor::new(Vec::with_capacity(128 * 1024));
-    let encoder = JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY);
+    let encoder = JpegEncoder::new_with_quality(&mut out, quality);
     rgb.write_with_encoder(encoder)
         .map_err(|e| format!("JPEG encode failed: {e}"))?;
-    drop(rgb);
-    Ok(STANDARD.encode(out.into_inner()))
+    Ok(out.into_inner())
+}
+
+fn encode_rgb_to_png_bytes(rgb: &RgbImage) -> Result<Vec<u8>, String> {
+    let mut out = Cursor::new(Vec::with_capacity(128 * 1024));
+    let encoder = PngEncoder::new(&mut out);
+    rgb.write_with_encoder(encoder)
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+    Ok(out.into_inner())
+}
+
+fn encode_rgb_to_jpeg_base64_with_quality(rgb: RgbImage, quality: u8) -> Result<String, String> {
+    let res = encode_rgb_to_jpeg_bytes(&rgb, quality);
+    zeroize_rgb_image(rgb);
+    Ok(encode_bytes_to_base64_zeroizing(res?))
+}
+
+pub fn encode_rgb_to_jpeg_base64(rgb: RgbImage) -> Result<String, String> {
+    encode_rgb_to_jpeg_base64_with_quality(rgb, JPEG_QUALITY)
+}
+
+pub fn encode_snip_rgb_to_base64(rgb: RgbImage) -> Result<String, String> {
+    let pixels = (rgb.width() as u64).saturating_mul(rgb.height() as u64);
+    if should_try_snip_png(pixels) {
+        match encode_rgb_to_png_bytes(&rgb) {
+            Ok(png_bytes) if png_bytes.len() <= SNIP_PNG_MAX_BYTES => {
+                zeroize_rgb_image(rgb);
+                return Ok(encode_bytes_to_base64_zeroizing(png_bytes));
+            }
+            Ok(mut png_bytes) => {
+                crate::core::zeroize_bytes(&mut png_bytes);
+            }
+            Err(err) => {
+                zeroize_rgb_image(rgb);
+                return Err(err);
+            }
+        }
+    }
+    encode_rgb_to_jpeg_base64_with_quality(rgb, snip_jpeg_quality(pixels))
 }
 
 pub fn encode_rgba_to_jpeg_base64(img: RgbaImage) -> Result<String, String> {
@@ -354,7 +425,8 @@ pub fn encode_rgba_to_jpeg_base64(img: RgbaImage) -> Result<String, String> {
         false,
         MAX_SEND_WIDTH,
     );
-    drop(img);
+    let mut raw = img.into_raw();
+    crate::core::zeroize_bytes(&mut raw);
     encode_rgb_to_jpeg_base64(rgb)
 }
 
@@ -580,5 +652,81 @@ mod tests {
         assert_eq!(rgb_scaled.dimensions(), (1600, 800));
         assert_eq!(rgb_scaled.get_pixel(0, 0).0, [40, 90, 200]);
         assert_eq!(rgb_scaled.get_pixel(1599, 799).0, [40, 90, 200]);
+    }
+
+    #[test]
+    fn snip_encoding_thresholds_select_png_and_jpeg_quality() {
+        assert!(!should_try_snip_png(0));
+        assert!(should_try_snip_png(1));
+        assert!(should_try_snip_png(SNIP_PNG_MAX_PIXELS));
+        assert!(!should_try_snip_png(SNIP_PNG_MAX_PIXELS + 1));
+
+        assert_eq!(snip_jpeg_quality(1), SNIP_COMPACT_JPEG_QUALITY);
+        assert_eq!(snip_jpeg_quality(SNIP_PNG_MAX_PIXELS), SNIP_COMPACT_JPEG_QUALITY);
+        assert_eq!(
+            snip_jpeg_quality(SNIP_COMPACT_JPEG_MAX_PIXELS),
+            SNIP_COMPACT_JPEG_QUALITY
+        );
+        assert_eq!(snip_jpeg_quality(SNIP_COMPACT_JPEG_MAX_PIXELS + 1), JPEG_QUALITY);
+    }
+
+    #[test]
+    fn encode_snip_uses_lossless_png_for_small_crisp_snip() {
+        let mut src = RgbImage::new(240, 120);
+        for y in 0..src.height() {
+            for x in 0..src.width() {
+                let on = (x % 8 == 0) || (y % 12 == 0) || ((x + y) % 17 == 0);
+                let px = if on { [230, 240, 255] } else { [18, 22, 28] };
+                src.put_pixel(x, y, image::Rgb(px));
+            }
+        }
+        let expected = src.clone();
+        let b64 = encode_snip_rgb_to_base64(src).unwrap();
+        assert!(b64.starts_with("iVBORw0KGgo"));
+        let bytes = STANDARD.decode(b64).unwrap();
+        assert!(bytes.len() <= SNIP_PNG_MAX_BYTES);
+        assert_eq!(image::guess_format(&bytes).unwrap(), ImageFormat::Png);
+        let decoded = image::load_from_memory_with_format(&bytes, ImageFormat::Png)
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(decoded, expected);
+    }
+
+    #[test]
+    fn encode_snip_falls_back_to_jpeg_when_png_exceeds_byte_cap() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_byte = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        };
+        let (w, h) = (700u32, 600u32);
+        let mut raw = vec![0u8; (w * h * 3) as usize];
+        for b in &mut raw {
+            *b = next_byte();
+        }
+        let img = RgbImage::from_raw(w, h, raw).unwrap();
+        let b64 = encode_snip_rgb_to_base64(img).unwrap();
+        assert!(!b64.starts_with("iVBORw0KGgo"));
+        let bytes = STANDARD.decode(b64).unwrap();
+        assert_eq!(image::guess_format(&bytes).unwrap(), ImageFormat::Jpeg);
+        let decoded = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg).unwrap();
+        assert_eq!(decoded.width(), w);
+        assert_eq!(decoded.height(), h);
+    }
+
+    #[test]
+    fn encode_snip_uses_jpeg_above_pixel_threshold() {
+        for (w, h) in [(900u32, 700u32), (1200u32, 900u32)] {
+            let img = RgbImage::from_pixel(w, h, image::Rgb([24, 32, 48]));
+            let b64 = encode_snip_rgb_to_base64(img).unwrap();
+            assert!(!b64.starts_with("iVBORw0KGgo"));
+            let bytes = STANDARD.decode(b64).unwrap();
+            assert_eq!(image::guess_format(&bytes).unwrap(), ImageFormat::Jpeg);
+            let decoded = image::load_from_memory_with_format(&bytes, ImageFormat::Jpeg).unwrap();
+            assert_eq!(decoded.width(), w);
+            assert_eq!(decoded.height(), h);
+        }
     }
 }

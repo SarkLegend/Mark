@@ -1,5 +1,5 @@
 use crate::markdown::MarkdownDoc;
-use crate::settings::{self, EffortOption, HotkeyConfig, Settings};
+use crate::settings::{self, EffortOption, HotkeyConfig, PromptPreset, Settings};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -28,10 +28,18 @@ pub struct UiState {
     pub loading_started_at: Option<Instant>,
     pub spinner_phase: f32,
     pub copy_all_feedback: Option<(bool, Instant)>,
+    pub error_copy_feedback: Option<(bool, Instant)>,
     pub code_copy_feedback: HashMap<usize, (bool, Instant)>,
     pub header_models_open: bool,
     pub header_models_scroll: usize,
     pub header_models_syncing: bool,
+    pub followup: TextFieldState,
+    pub followup_focused: bool,
+    pub history_len: usize,
+    pub history_index: Option<usize>,
+    pub history_meta: Option<(String, String)>,
+    pub streaming_model: String,
+    pub streaming_label: String,
 }
 
 impl Default for UiState {
@@ -50,10 +58,18 @@ impl Default for UiState {
             loading_started_at: None,
             spinner_phase: 0.0,
             copy_all_feedback: None,
+            error_copy_feedback: None,
             code_copy_feedback: HashMap::new(),
             header_models_open: false,
             header_models_scroll: 0,
             header_models_syncing: false,
+            followup: TextFieldState::new("", false, false),
+            followup_focused: false,
+            history_len: 0,
+            history_index: None,
+            history_meta: None,
+            streaming_model: String::new(),
+            streaming_label: String::new(),
         }
     }
 }
@@ -97,6 +113,35 @@ impl UiState {
         !self.streaming && self.has_capture && self.view() == ViewKind::Error
     }
 
+    pub fn show_followup(&self) -> bool {
+        self.interactive
+            && !self.show_settings
+            && !self.streaming
+            && (self.has_capture || self.has_output() || self.history_len > 0)
+    }
+
+    pub fn show_history_nav(&self) -> bool {
+        !self.show_settings && !self.streaming && self.history_len > 1
+    }
+
+    pub fn can_history_prev(&self) -> bool {
+        self.show_history_nav() && self.history_index.is_some_and(|i| i > 0)
+    }
+
+    pub fn can_history_next(&self) -> bool {
+        self.show_history_nav()
+            && self.history_index.is_some_and(|i| i + 1 < self.history_len)
+    }
+
+    pub fn history_position_label(&self) -> Option<String> {
+        self.show_history_nav()
+            .then(|| {
+                self.history_index
+                    .map(|i| format!("{}/{}", i + 1, self.history_len))
+            })
+            .flatten()
+    }
+
     pub fn loading_status(&self) -> Option<String> {
         if !self.streaming || self.has_output() {
             return None;
@@ -114,15 +159,68 @@ impl UiState {
         }
     }
 
+    pub fn has_feedback_active(&self) -> bool {
+        self.copy_all_feedback.is_some()
+            || self.error_copy_feedback.is_some()
+            || !self.code_copy_feedback.is_empty()
+    }
+
+    pub fn loading_title(&self) -> &'static str {
+        match self.streaming_label.as_str() {
+            "Clipboard" => "Analyzing clipboard…",
+            "Follow-up" => "Answering follow-up…",
+            "Retry" => "Retrying capture…",
+            _ => "Analyzing screenshot…",
+        }
+    }
+
+    pub fn loading_status_line(&self) -> String {
+        if self.reasoning_chars > 0 {
+            self.loading_status().unwrap_or_default()
+        } else if let Some(t) = self.loading_started_at {
+            format!("Waiting for response · {}s", t.elapsed().as_secs())
+        } else {
+            "Connecting…".into()
+        }
+    }
+
+    pub fn error_title(&self) -> &'static str {
+        let Some(msg) = self.error.as_deref() else {
+            return "Request failed";
+        };
+        if is_hotkey_error(msg) {
+            return "Shortcut conflict";
+        }
+        let lower = msg.to_ascii_lowercase();
+        if lower.contains("api key") {
+            "API key required"
+        } else if lower.contains("clipboard") {
+            "Clipboard unavailable"
+        } else {
+            "Request failed"
+        }
+    }
+
     pub fn clear(&mut self) {
         self.streaming = false;
         self.has_capture = false;
         self.reasoning_chars = 0;
         self.error = None;
-        self.last_markdown.clear();
+        self.copy_all_feedback = None;
+        self.error_copy_feedback = None;
+        crate::core::zeroize_string(&mut self.last_markdown);
         self.doc = None;
         self.loading_started_at = None;
         self.code_copy_feedback.clear();
+        crate::core::zeroize_string(&mut self.followup.text);
+        self.followup.caret = 0;
+        self.followup.sel_anchor = None;
+        self.followup_focused = false;
+        self.history_len = 0;
+        self.history_index = None;
+        self.history_meta = None;
+        crate::core::zeroize_string(&mut self.streaming_model);
+        crate::core::zeroize_string(&mut self.streaming_label);
     }
 }
 
@@ -140,6 +238,13 @@ pub fn format_thousands(n: usize) -> String {
 
 pub fn format_opacity_pct(opacity: f64) -> String {
     format!("{}%", (settings::clamp_opacity(opacity) * 100.0).round() as i64)
+}
+
+pub fn format_font_scale_pct(scale: f64) -> String {
+    format!(
+        "{}%",
+        (settings::clamp_font_scale(scale) * 100.0).round() as i64
+    )
 }
 
 pub const MAX_DROPDOWN_VISIBLE: usize = 8;
@@ -539,11 +644,20 @@ fn next_word_boundary(s: &str, pos: usize) -> usize {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FocusTarget {
+    Provider,
     ApiKey,
     BaseUrl,
     Model,
+    Effort,
+    Preset,
     SystemPrompt,
+    OpacitySlider,
+    FontScaleSlider,
+    HotkeysToggle,
     Hotkey(usize),
+    CancelBtn,
+    SaveBtn,
+    FollowUp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -551,6 +665,7 @@ pub enum DropdownKind {
     Provider,
     Effort,
     SyncedModels,
+    Preset,
 }
 
 #[derive(Debug, Clone)]
@@ -571,18 +686,22 @@ pub struct SettingsFormState {
     pub sync_pending_on_blur: bool,
     pub synced_pool_valid: bool,
     pub dropdown_scroll: usize,
+    pub dropdown_highlight: usize,
     pub effort_options: Vec<EffortOption>,
     pub selected_effort: String,
     pub effort_hint: String,
     pub syncing_models: bool,
+    pub presets: Vec<PromptPreset>,
+    pub active_preset: Option<usize>,
+    pub base_prompt: String,
     pub system_prompt: TextFieldState,
     pub opacity: f64,
+    pub font_scale: f64,
     pub hotkeys_open: bool,
     pub hotkeys: HotkeyConfig,
     pub status_error: Option<String>,
     pub focused: Option<FocusTarget>,
     pub open_dropdown: Option<DropdownKind>,
-    pub slider_dragging: bool,
 }
 
 impl SettingsFormState {
@@ -628,19 +747,75 @@ impl SettingsFormState {
             sync_pending_on_blur: false,
             synced_pool_valid: false,
             dropdown_scroll: 0,
+            dropdown_highlight: 0,
             effort_options: resolved.options,
             selected_effort: resolved.selected,
             effort_hint: String::new(),
             syncing_models: false,
-            system_prompt: TextFieldState::new(s.system_prompt.clone(), true, false),
+            presets: (0..s.preset_count())
+                .filter_map(|i| s.preset_at(i))
+                .map(|(name, prompt)| PromptPreset {
+                    name: name.into(),
+                    prompt: prompt.into(),
+                })
+                .collect(),
+            active_preset: s.active_preset.filter(|&i| i < s.preset_count()),
+            base_prompt: s.system_prompt.clone(),
+            system_prompt: TextFieldState::new(s.active_system_prompt().to_string(), true, false),
             opacity: settings::clamp_opacity(s.opacity),
+            font_scale: settings::clamp_font_scale(s.font_scale),
             hotkeys_open: false,
             hotkeys: active_hotkeys.clone(),
             status_error: None,
             focused: None,
             open_dropdown: None,
-            slider_dragging: false,
         }
+    }
+
+    pub fn tab_order(&self) -> Vec<FocusTarget> {
+        let mut order = Vec::with_capacity(12 + settings::HOTKEY_SPECS.len());
+        order.extend_from_slice(&[
+            FocusTarget::Provider,
+            FocusTarget::ApiKey,
+            FocusTarget::BaseUrl,
+            FocusTarget::Model,
+            FocusTarget::Effort,
+            FocusTarget::Preset,
+            FocusTarget::SystemPrompt,
+            FocusTarget::OpacitySlider,
+            FocusTarget::FontScaleSlider,
+            FocusTarget::HotkeysToggle,
+        ]);
+        if self.hotkeys_open {
+            for i in 0..settings::HOTKEY_SPECS.len() {
+                order.push(FocusTarget::Hotkey(i));
+            }
+        }
+        order.push(FocusTarget::CancelBtn);
+        order.push(FocusTarget::SaveBtn);
+        order
+    }
+
+    pub fn step_focus(&mut self, reverse: bool) -> FocusTarget {
+        let order = self.tab_order();
+        let next = match self.focused.and_then(|cur| order.iter().position(|t| *t == cur)) {
+            None => {
+                if reverse {
+                    order[order.len() - 1]
+                } else {
+                    order[0]
+                }
+            }
+            Some(i) => {
+                if reverse {
+                    order[(i + order.len() - 1) % order.len()]
+                } else {
+                    order[(i + 1) % order.len()]
+                }
+            }
+        };
+        self.focused = Some(next);
+        next
     }
 
     pub fn active_text_field_mut(&mut self) -> Option<&mut TextFieldState> {
@@ -657,18 +832,95 @@ impl SettingsFormState {
         matches!(self.focused, Some(FocusTarget::Hotkey(_)))
     }
 
+    /// Handles dirty/filter/dropdown state transitions after editing a Settings text field.
+    /// Returns `(sync_now, model_edited)`.
+    pub fn on_text_field_edited(&mut self, target: FocusTarget, pasted: bool) -> (bool, bool) {
+        match target {
+            FocusTarget::ApiKey => {
+                self.api_key_dirty = true;
+                self.synced_pool_valid = false;
+                if pasted {
+                    (!self.base_url.text.trim().is_empty(), false)
+                } else {
+                    self.sync_pending_on_blur = true;
+                    (false, false)
+                }
+            }
+            FocusTarget::BaseUrl => {
+                self.synced_pool_valid = false;
+                if pasted {
+                    (!self.base_url.text.trim().is_empty(), false)
+                } else {
+                    self.sync_pending_on_blur = true;
+                    (false, false)
+                }
+            }
+            FocusTarget::Model => {
+                self.model_dirty = true;
+                self.model_filter_active = true;
+                self.dropdown_scroll = 0;
+                self.dropdown_highlight = 0;
+                let cur = self.model.text.trim();
+                let exact = !cur.is_empty() && self.synced_models.iter().any(|m| m == cur);
+                let has_matches =
+                    !filter_model_pool(&self.synced_models, &self.model.text, true).is_empty();
+                if has_matches && !exact {
+                    self.open_dropdown = Some(DropdownKind::SyncedModels);
+                } else if self.open_dropdown == Some(DropdownKind::SyncedModels) {
+                    self.open_dropdown = None;
+                }
+                (false, true)
+            }
+            _ => (false, false),
+        }
+    }
+
+    pub fn select_preset(&mut self, next: Option<usize>) {
+        match self.active_preset {
+            Some(i) if i < self.presets.len() => {
+                self.presets[i].prompt = self.system_prompt.text.clone();
+            }
+            _ => self.base_prompt = self.system_prompt.text.clone(),
+        }
+        self.active_preset = next.filter(|&i| i < self.presets.len());
+        let text = match self.active_preset {
+            Some(i) => self.presets[i].prompt.clone(),
+            None => self.base_prompt.clone(),
+        };
+        self.system_prompt.set_text(text);
+    }
+
     pub fn to_settings(&self) -> Settings {
+        let mut presets = self.presets.clone();
+        let mut base = self.base_prompt.clone();
+        let active_preset = self.active_preset.filter(|&i| i < presets.len());
+        match active_preset {
+            Some(i) => presets[i].prompt = self.system_prompt.text.clone(),
+            None => base = self.system_prompt.text.clone(),
+        }
+        if presets == settings::default_prompt_presets() {
+            presets.clear();
+        }
         Settings {
             provider: self.provider.clone(),
             base_url: self.base_url.text.clone(),
             model: self.model.text.clone(),
             reasoning_effort: self.selected_effort.clone(),
-            system_prompt: self.system_prompt.text.clone(),
+            system_prompt: base,
             opacity: settings::clamp_opacity(self.opacity),
+            font_scale: settings::clamp_font_scale(self.font_scale),
             hotkeys: self.hotkeys.clone(),
             window: None,
             provider_profiles: HashMap::new(),
+            prompt_presets: presets,
+            active_preset,
         }
+    }
+}
+
+impl Drop for SettingsFormState {
+    fn drop(&mut self) {
+        crate::core::zeroize_string(&mut self.api_key.text);
     }
 }
 
@@ -696,22 +948,37 @@ impl RectF {
     pub fn contains(self, px: f32, py: f32) -> bool {
         px >= self.x && px <= self.x + self.w && py >= self.y && py <= self.y + self.h
     }
+
+    pub fn intersect(self, other: RectF) -> Option<RectF> {
+        let x0 = self.x.max(other.x);
+        let y0 = self.y.max(other.y);
+        let x1 = self.right().min(other.right());
+        let y1 = self.bottom().min(other.bottom());
+        (x1 > x0 && y1 > y0).then_some(RectF::new(x0, y0, x1 - x0, y1 - y0))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HitId {
     HeaderDrag,
     ModeToggle,
+    PresetChip,
     ModelChip,
     HeaderModelOption(usize),
     Stop,
     Retry,
+    HistoryPrev,
+    HistoryNext,
+    FollowUpInput,
+    FollowUpSend,
     CopyAll,
     Clear,
     SettingsToggle,
     ActionFull,
     ActionSnip,
+    ActionClipboard,
     OpenSettings,
+    CopyError,
     DismissError,
     CopyCode(usize),
     Link(String),
@@ -728,8 +995,10 @@ pub enum HitId {
     BaseUrlInput,
     ModelInput,
     SyncModels,
+    PresetDropdown,
     SystemPromptInput,
     OpacitySlider,
+    FontScaleSlider,
     HotkeysToggle,
     ResetHotkeys,
     HotkeyInput(usize),
@@ -915,5 +1184,239 @@ mod tests {
             format_model_option_label("unknown-model", &vision),
             "unknown-model"
         );
+    }
+
+    #[test]
+    fn settings_form_preset_switch_keeps_edits() {
+        let def = Settings::default();
+        let untouched =
+            SettingsFormState::from_settings(&def, &def.hotkeys, String::new(), None);
+        assert_eq!(untouched.presets.len(), 4);
+        assert_eq!(untouched.system_prompt.text, settings::DEFAULT_SYSTEM_PROMPT);
+        assert!(untouched.to_settings().prompt_presets.is_empty());
+
+        let mut form = untouched;
+        form.system_prompt.set_text("base2");
+        form.select_preset(Some(0));
+        assert_eq!(form.system_prompt.text, settings::DEFAULT_PRESETS[0].1);
+
+        form.system_prompt.set_text("p0");
+        form.select_preset(None);
+        assert_eq!(form.system_prompt.text, "base2");
+
+        let out = form.to_settings();
+        assert_eq!(out.system_prompt, "base2");
+        assert_eq!(out.prompt_presets.len(), 4);
+        assert_eq!(out.prompt_presets[0].prompt, "p0");
+        assert_eq!(out.active_preset, None);
+    }
+
+    #[test]
+    fn followup_input_shown_only_in_interactive_with_capture_or_answer() {
+        let mut ui = UiState::default();
+        assert!(!ui.show_followup());
+
+        ui.has_capture = true;
+        assert!(!ui.show_followup()); // Stealth mode
+
+        ui.interactive = true;
+        assert!(ui.show_followup());
+
+        ui.streaming = true;
+        assert!(!ui.show_followup());
+
+        ui.streaming = false;
+        ui.show_settings = true;
+        assert!(!ui.show_followup());
+
+        ui.show_settings = false;
+        ui.has_capture = false;
+        assert!(!ui.show_followup());
+
+        ui.history_len = 1;
+        assert!(ui.show_followup());
+
+        ui.history_len = 0;
+        ui.doc = Some(Arc::new(MarkdownDoc {
+            blocks: vec![Block::Paragraph {
+                runs: vec![InlineRun {
+                    text: "answer".into(),
+                    bold: false,
+                    italic: false,
+                    strike: false,
+                    code: false,
+                    math: false,
+                    link: None,
+                }],
+            }],
+        }));
+        assert!(ui.show_followup());
+    }
+
+    #[test]
+    fn history_nav_flags_and_clear_reset_history_and_followup() {
+        let mut ui = UiState {
+            history_len: 1,
+            history_index: Some(0),
+            ..Default::default()
+        };
+        assert!(!ui.show_history_nav());
+        assert!(!ui.can_history_prev());
+        assert!(!ui.can_history_next());
+        assert_eq!(ui.history_position_label(), None);
+
+        ui.history_len = 3;
+        ui.history_index = Some(0);
+        assert!(ui.show_history_nav());
+        assert!(!ui.can_history_prev());
+        assert!(ui.can_history_next());
+        assert_eq!(ui.history_position_label().as_deref(), Some("1/3"));
+
+        ui.history_index = Some(1);
+        assert!(ui.can_history_prev());
+        assert!(ui.can_history_next());
+        assert_eq!(ui.history_position_label().as_deref(), Some("2/3"));
+
+        ui.history_index = Some(2);
+        assert!(ui.can_history_prev());
+        assert!(!ui.can_history_next());
+        assert_eq!(ui.history_position_label().as_deref(), Some("3/3"));
+
+        ui.streaming = true;
+        assert!(!ui.show_history_nav());
+        ui.streaming = false;
+        ui.show_settings = true;
+        assert!(!ui.show_history_nav());
+        ui.show_settings = false;
+
+        ui.followup.set_text("why step 2?");
+        ui.followup_focused = true;
+        ui.history_meta = Some(("m".into(), "Capture".into()));
+        ui.streaming_model = "m".into();
+        ui.streaming_label = "Capture".into();
+
+        ui.clear();
+        assert!(ui.followup.text.is_empty());
+        assert_eq!(ui.followup.caret, 0);
+        assert_eq!(ui.followup.sel_anchor, None);
+        assert!(!ui.followup_focused);
+        assert_eq!(ui.history_len, 0);
+        assert_eq!(ui.history_index, None);
+        assert_eq!(ui.history_meta, None);
+        assert!(ui.streaming_model.is_empty());
+        assert!(ui.streaming_label.is_empty());
+    }
+
+    #[test]
+    fn format_font_scale_pct_and_rect_intersect() {
+        assert_eq!(format_font_scale_pct(0.5), "85%");
+        assert_eq!(format_font_scale_pct(1.0), "100%");
+        assert_eq!(format_font_scale_pct(1.15), "115%");
+        assert_eq!(format_font_scale_pct(2.0), "130%");
+        assert_eq!(format_font_scale_pct(f64::NAN), "100%");
+
+        let a = RectF::new(10.0, 20.0, 100.0, 80.0);
+        let b = RectF::new(50.0, 60.0, 100.0, 80.0);
+        let hit = a.intersect(b).unwrap();
+        assert_eq!(hit.x, 50.0);
+        assert_eq!(hit.y, 60.0);
+        assert_eq!(hit.w, 60.0);
+        assert_eq!(hit.h, 40.0);
+        assert!(a.intersect(RectF::new(110.0, 20.0, 10.0, 10.0)).is_none());
+    }
+
+    #[test]
+    fn settings_form_tab_order_and_step_focus_wrap() {
+        let def = Settings::default();
+        let mut form =
+            SettingsFormState::from_settings(&def, &def.hotkeys, String::new(), None);
+        let closed = form.tab_order();
+        assert_eq!(closed.len(), 12);
+        assert_eq!(closed.first(), Some(&FocusTarget::Provider));
+        assert_eq!(closed.last(), Some(&FocusTarget::SaveBtn));
+        assert!(!closed.contains(&FocusTarget::Hotkey(0)));
+
+        assert_eq!(form.step_focus(false), FocusTarget::Provider);
+        assert_eq!(form.step_focus(true), FocusTarget::SaveBtn);
+        assert_eq!(form.step_focus(false), FocusTarget::Provider);
+
+        form.focused = None;
+        assert_eq!(form.step_focus(true), FocusTarget::SaveBtn);
+
+        form.hotkeys_open = true;
+        let open = form.tab_order();
+        assert_eq!(open.len(), 12 + settings::HOTKEY_SPECS.len());
+        form.focused = Some(FocusTarget::HotkeysToggle);
+        assert_eq!(form.step_focus(false), FocusTarget::Hotkey(0));
+        form.focused = Some(FocusTarget::Hotkey(settings::HOTKEY_SPECS.len() - 1));
+        assert_eq!(form.step_focus(false), FocusTarget::CancelBtn);
+        assert_eq!(
+            form.step_focus(true),
+            FocusTarget::Hotkey(settings::HOTKEY_SPECS.len() - 1)
+        );
+    }
+
+    #[test]
+    fn loading_and_error_titles_and_status_line() {
+        let mut ui = UiState::default();
+        assert_eq!(ui.loading_title(), "Analyzing screenshot…");
+        assert_eq!(ui.loading_status_line(), "Connecting…");
+        ui.streaming_label = "Clipboard".into();
+        assert_eq!(ui.loading_title(), "Analyzing clipboard…");
+        ui.streaming_label = "Follow-up".into();
+        assert_eq!(ui.loading_title(), "Answering follow-up…");
+        ui.streaming_label = "Retry".into();
+        assert_eq!(ui.loading_title(), "Retrying capture…");
+
+        ui.streaming = true;
+        ui.loading_started_at = Some(Instant::now());
+        assert!(ui.loading_status_line().starts_with("Waiting for response · "));
+        ui.reasoning_chars = 512;
+        assert!(ui.loading_status_line().starts_with("Thinking… 512 chars"));
+
+        ui.error = Some("Shortcut for Full Capture is already registered".into());
+        assert_eq!(ui.error_title(), "Shortcut conflict");
+        ui.error = Some("API key missing for Hexide".into());
+        assert_eq!(ui.error_title(), "API key required");
+        ui.error = Some("Clipboard has no text".into());
+        assert_eq!(ui.error_title(), "Clipboard unavailable");
+        ui.error = Some("HTTP 502: bad gateway".into());
+        assert_eq!(ui.error_title(), "Request failed");
+
+        assert!(!ui.has_feedback_active());
+        ui.copy_all_feedback = Some((true, Instant::now()));
+        ui.error_copy_feedback = Some((true, Instant::now()));
+        assert!(ui.has_feedback_active());
+        ui.clear();
+        assert!(!ui.has_feedback_active());
+        assert!(ui.copy_all_feedback.is_none());
+        assert!(ui.error_copy_feedback.is_none());
+    }
+
+    #[test]
+    fn settings_form_on_text_field_edited_resets_highlight_and_toggles_model_dropdown() {
+        let def = Settings::default();
+        let mut form =
+            SettingsFormState::from_settings(&def, &def.hotkeys, "sk-test".into(), None);
+        form.synced_models = vec!["alpha-vision".into(), "beta-text".into()];
+        form.dropdown_scroll = 3;
+        form.dropdown_highlight = 7;
+
+        form.model.set_text("alpha");
+        let (sync_now, model_edited) = form.on_text_field_edited(FocusTarget::Model, false);
+        assert!(!sync_now);
+        assert!(model_edited);
+        assert!(form.model_dirty);
+        assert!(form.model_filter_active);
+        assert_eq!(form.dropdown_scroll, 0);
+        assert_eq!(form.dropdown_highlight, 0);
+        assert_eq!(form.open_dropdown, Some(DropdownKind::SyncedModels));
+
+        form.model.set_text("alpha-vision");
+        form.on_text_field_edited(FocusTarget::Model, false);
+        assert_eq!(form.open_dropdown, None);
+
+        assert_eq!(form.on_text_field_edited(FocusTarget::ApiKey, true), (true, false));
+        assert!(form.api_key_dirty);
     }
 }

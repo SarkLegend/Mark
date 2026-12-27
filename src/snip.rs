@@ -263,10 +263,11 @@ mod win {
         dim_dc: HDC,
         dim_bmp: HBITMAP,
         dim_old: HGDIOBJ,
+        dim_ptr: *mut u8,
         bright_dc: HDC,
         bright_bmp: HBITMAP,
         bright_old: HGDIOBJ,
-        bright_ptr: *const u8,
+        bright_ptr: *mut u8,
         pixel_bytes: usize,
         back_dc: HDC,
         back_bmp: HBITMAP,
@@ -295,6 +296,11 @@ mod win {
         fn drop(&mut self) {
             unsafe {
                 if !self.dim_dc.is_invalid() {
+                    if !self.dim_ptr.is_null() && self.pixel_bytes > 0 {
+                        let slice = std::slice::from_raw_parts_mut(self.dim_ptr, self.pixel_bytes);
+                        crate::core::zeroize_bytes(slice);
+                        self.dim_ptr = ptr::null_mut();
+                    }
                     let _ = SelectObject(self.dim_dc, self.dim_old);
                     if !self.dim_bmp.is_invalid() {
                         let _ = DeleteObject(self.dim_bmp.into());
@@ -302,6 +308,12 @@ mod win {
                     let _ = DeleteDC(self.dim_dc);
                 }
                 if !self.bright_dc.is_invalid() {
+                    if !self.bright_ptr.is_null() && self.pixel_bytes > 0 {
+                        let slice =
+                            std::slice::from_raw_parts_mut(self.bright_ptr, self.pixel_bytes);
+                        crate::core::zeroize_bytes(slice);
+                        self.bright_ptr = ptr::null_mut();
+                    }
                     let _ = SelectObject(self.bright_dc, self.bright_old);
                     if !self.bright_bmp.is_invalid() {
                         let _ = DeleteObject(self.bright_bmp.into());
@@ -928,6 +940,8 @@ mod win {
                 if !back_dc.is_invalid() {
                     let _ = DeleteDC(back_dc);
                 }
+                crate::core::zeroize_bytes(dim_slice);
+                crate::core::zeroize_bytes(bright_slice);
                 release_dib(bright_dc, bright_bmp, bright_old);
                 release_dib(dim_dc, dim_bmp, dim_old);
                 return Err("failed to create snip back buffer".into());
@@ -976,10 +990,11 @@ mod win {
                 dim_dc,
                 dim_bmp,
                 dim_old,
+                dim_ptr,
                 bright_dc,
                 bright_bmp,
                 bright_old,
-                bright_ptr: bright_ptr as *const u8,
+                bright_ptr,
                 pixel_bytes,
                 back_dc,
                 back_bmp,
@@ -1109,7 +1124,7 @@ mod win {
         drop(guard);
 
         if let Some(rgb) = maybe_rgb {
-            let b64 = capture::encode_rgb_to_jpeg_base64(rgb)?;
+            let b64 = capture::encode_snip_rgb_to_base64(rgb)?;
             ai::start_stateless_stream(Arc::clone(core), Arc::new(b64));
         }
         Ok(())

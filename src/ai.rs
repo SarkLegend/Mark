@@ -1,4 +1,4 @@
-use crate::core::{zeroize_arc_string, AppCore, UiEvent};
+use crate::core::{zeroize_arc_string, zeroize_string, AppCore, UiEvent};
 use crate::settings::{get_api_key_for_provider, provider_display_name, Settings};
 use serde::Serialize;
 use serde_json::Value;
@@ -301,6 +301,63 @@ pub fn start_stateless_stream(core: Arc<AppCore>, base64_jpeg: Arc<String>) {
             zeroize_arc_string(prev);
         }
     }
+    start_stream(core, UserInput::Image(&base64_jpeg), "Capture");
+    drop(base64_jpeg);
+}
+
+pub fn start_text_stream(core: Arc<AppCore>, mut text: String) {
+    // Clear any prior screenshot so Retry won't re-send an unrelated image.
+    if let Ok(mut g) = core.last_capture.lock() {
+        if let Some(prev) = g.take() {
+            zeroize_arc_string(prev);
+        }
+    }
+    start_stream(core, UserInput::Text(&text), "Clipboard");
+    zeroize_string(&mut text);
+}
+
+pub fn start_retry_stream(core: Arc<AppCore>) {
+    let maybe_b64 = core
+        .last_capture
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(Arc::clone));
+    let Some(b64) = maybe_b64 else {
+        return;
+    };
+    start_stream(core, UserInput::Image(&b64), "Retry");
+    drop(b64);
+}
+
+pub fn start_followup_stream(
+    core: Arc<AppCore>,
+    base64_jpeg: Option<Arc<String>>,
+    mut prev_answer: Option<String>,
+    mut prompt: String,
+) {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() {
+        if let Some(ref mut prev) = prev_answer {
+            zeroize_string(prev);
+        }
+        zeroize_string(&mut prompt);
+        drop(base64_jpeg);
+        return;
+    }
+    let input = UserInput::FollowUp {
+        base64_jpeg: base64_jpeg.as_deref().map(String::as_str),
+        prev_answer: prev_answer.as_deref(),
+        prompt: trimmed,
+    };
+    start_stream(core, input, "Follow-up");
+    drop(base64_jpeg);
+    if let Some(ref mut prev) = prev_answer {
+        zeroize_string(prev);
+    }
+    zeroize_string(&mut prompt);
+}
+
+fn start_stream(core: Arc<AppCore>, input: UserInput<'_>, label: &'static str) {
     let my_gen = core.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if let Ok(mut guard) = core.active_stream.lock() {
         if let Some(prev) = guard.take() {
@@ -308,17 +365,17 @@ pub fn start_stateless_stream(core: Arc<AppCore>, base64_jpeg: Arc<String>) {
         }
     }
 
-    core.post_event(UiEvent::ShowIfHidden);
-    if let Ok(mut md) = core.last_markdown.lock() {
-        md.clear();
-    }
-    core.post_event(UiEvent::StreamStarted);
-
     let settings: Settings = core
         .settings
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
+
+    core.post_event(UiEvent::ShowIfHidden);
+    core.post_event(UiEvent::StreamStarted {
+        model: settings.model.trim().to_string(),
+        label,
+    });
 
     let endpoint_url = match prepare_stream_endpoint(&settings) {
         Ok(url) => url,
@@ -329,7 +386,7 @@ pub fn start_stateless_stream(core: Arc<AppCore>, base64_jpeg: Arc<String>) {
     };
 
     let api_key = match get_api_key_for_provider(&settings.provider) {
-        Ok(k) if !k.trim().is_empty() => k,
+        Ok(k) if !k.trim().is_empty() => crate::core::ZeroizeString::new(k),
         Ok(_) => {
             let toggle_mode = core
                 .active_hotkeys
@@ -349,6 +406,14 @@ pub fn start_stateless_stream(core: Arc<AppCore>, base64_jpeg: Arc<String>) {
         }
     };
 
+    let body_bytes = match serialize_chat_request_bytes(&settings, input) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            core.post_event(UiEvent::Error(err));
+            return;
+        }
+    };
+
     let core_task = Arc::clone(&core);
     let handle = core
         .runtime
@@ -357,9 +422,8 @@ pub fn start_stateless_stream(core: Arc<AppCore>, base64_jpeg: Arc<String>) {
                 &core_task,
                 my_gen,
                 &endpoint_url,
-                &settings,
-                &api_key,
-                base64_jpeg,
+                api_key,
+                body_bytes,
             )
             .await;
             let is_current = core_task.stream_gen.load(Ordering::SeqCst) == my_gen;
@@ -385,11 +449,30 @@ pub fn start_stateless_stream(core: Arc<AppCore>, base64_jpeg: Arc<String>) {
     }
 }
 
+pub enum UserInput<'a> {
+    Image(&'a str),
+    Text(&'a str),
+    FollowUp {
+        base64_jpeg: Option<&'a str>,
+        prev_answer: Option<&'a str>,
+        prompt: &'a str,
+    },
+}
+
+pub fn image_mime_for_base64(base64_image: &str) -> &'static str {
+    if base64_image.starts_with("iVBORw0KGgo") {
+        "image/png"
+    } else {
+        "image/jpeg"
+    }
+}
+
 struct DataUri<'a>(&'a str);
 
 impl Serialize for DataUri<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_str(&format_args!("data:image/jpeg;base64,{}", self.0))
+        let mime = image_mime_for_base64(self.0);
+        serializer.collect_str(&format_args!("data:{mime};base64,{}", self.0))
     }
 }
 
@@ -408,7 +491,7 @@ enum UserContentPart<'a> {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum ChatMessage<'a> {
-    System {
+    Plain {
         role: &'a str,
         content: &'a str,
     },
@@ -422,25 +505,25 @@ enum ChatMessage<'a> {
 struct ChatRequest<'a> {
     model: &'a str,
     stream: bool,
-    messages: [ChatMessage<'a>; 2],
+    messages: Vec<ChatMessage<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'a str>,
 }
 
 pub fn serialize_chat_request_bytes(
     settings: &Settings,
-    base64_jpeg: &str,
+    input: UserInput<'_>,
 ) -> Result<Vec<u8>, String> {
     let effort = crate::settings::normalize_reasoning_effort(&settings.reasoning_effort);
-    let req = ChatRequest {
-        model: settings.model.trim(),
-        stream: true,
-        messages: [
-            ChatMessage::System {
-                role: "system",
-                content: &settings.system_prompt,
-            },
-            ChatMessage::User {
+    let system_prompt = settings.active_system_prompt();
+    let mut messages = Vec::with_capacity(4);
+    messages.push(ChatMessage::Plain {
+        role: "system",
+        content: system_prompt,
+    });
+    let input_len = match input {
+        UserInput::Image(base64_jpeg) => {
+            messages.push(ChatMessage::User {
                 role: "user",
                 content: [
                     UserContentPart::Text {
@@ -452,12 +535,90 @@ pub fn serialize_chat_request_bytes(
                         },
                     },
                 ],
-            },
-        ],
+            });
+            base64_jpeg.len()
+        }
+        UserInput::Text(text) => {
+            messages.push(ChatMessage::Plain {
+                role: "user",
+                content: text,
+            });
+            text.len()
+        }
+        UserInput::FollowUp {
+            base64_jpeg,
+            prev_answer,
+            prompt,
+        } => {
+            let prev = prev_answer.map(str::trim).filter(|s| !s.is_empty());
+            match (base64_jpeg, prev) {
+                (Some(b64), Some(ans)) => {
+                    messages.push(ChatMessage::User {
+                        role: "user",
+                        content: [
+                            UserContentPart::Text {
+                                text: "Analyze this screenshot.",
+                            },
+                            UserContentPart::ImageUrl {
+                                image_url: ImageUrlRef { url: DataUri(b64) },
+                            },
+                        ],
+                    });
+                    messages.push(ChatMessage::Plain {
+                        role: "assistant",
+                        content: ans,
+                    });
+                    messages.push(ChatMessage::Plain {
+                        role: "user",
+                        content: prompt,
+                    });
+                    b64.len() + ans.len() + prompt.len()
+                }
+                (Some(b64), None) => {
+                    messages.push(ChatMessage::User {
+                        role: "user",
+                        content: [
+                            UserContentPart::Text { text: prompt },
+                            UserContentPart::ImageUrl {
+                                image_url: ImageUrlRef { url: DataUri(b64) },
+                            },
+                        ],
+                    });
+                    b64.len() + prompt.len()
+                }
+                (None, Some(ans)) => {
+                    messages.push(ChatMessage::Plain {
+                        role: "user",
+                        content: "Analyze the provided content.",
+                    });
+                    messages.push(ChatMessage::Plain {
+                        role: "assistant",
+                        content: ans,
+                    });
+                    messages.push(ChatMessage::Plain {
+                        role: "user",
+                        content: prompt,
+                    });
+                    ans.len() + prompt.len()
+                }
+                (None, None) => {
+                    messages.push(ChatMessage::Plain {
+                        role: "user",
+                        content: prompt,
+                    });
+                    prompt.len()
+                }
+            }
+        }
+    };
+    let req = ChatRequest {
+        model: settings.model.trim(),
+        stream: true,
+        messages,
         reasoning_effort: (effort != crate::settings::DEFAULT_REASONING_EFFORT)
             .then_some(effort.as_str()),
     };
-    let mut buf = Vec::with_capacity(base64_jpeg.len() + settings.system_prompt.len() + 256);
+    let mut buf = Vec::with_capacity(input_len + system_prompt.len() + 320);
     serde_json::to_writer(&mut buf, &req)
         .map_err(|e| format!("failed to serialize chat request: {e}"))?;
     Ok(buf)
@@ -465,7 +626,8 @@ pub fn serialize_chat_request_bytes(
 
 #[cfg(test)]
 pub fn build_chat_payload(settings: &Settings, base64_jpeg: &str) -> Value {
-    let bytes = serialize_chat_request_bytes(settings, base64_jpeg).expect("serialize request");
+    let bytes = serialize_chat_request_bytes(settings, UserInput::Image(base64_jpeg))
+        .expect("serialize request");
     serde_json::from_slice(&bytes).expect("valid request JSON")
 }
 
@@ -733,10 +895,6 @@ pub fn format_models_sync_hint(
 }
 
 fn emit_stream_doc(core: &AppCore, full_md: &str, doc: crate::markdown::MarkdownDoc) {
-    if let Ok(mut md) = core.last_markdown.lock() {
-        md.clear();
-        md.push_str(full_md);
-    }
     core.post_event(UiEvent::StreamDoc {
         full_md: full_md.to_string(),
         doc: Arc::new(doc),
@@ -773,20 +931,17 @@ async fn stream_request(
     core: &AppCore,
     my_gen: u64,
     endpoint_url: &str,
-    settings: &Settings,
-    api_key: &str,
-    base64_jpeg: Arc<String>,
+    api_key: crate::core::ZeroizeString,
+    body_bytes: Vec<u8>,
 ) -> Result<(), String> {
     let client = stream_http_client()?;
 
-    let body_bytes = serialize_chat_request_bytes(settings, &base64_jpeg)?;
-    // Release this task's Arc handle before awaiting the network stream.
-    drop(base64_jpeg);
     let req = client
         .post(endpoint_url)
-        .bearer_auth(api_key)
+        .bearer_auth(api_key.as_str())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body_bytes);
+    drop(api_key);
 
     let mut resp = req
         .send()
@@ -816,7 +971,7 @@ async fn stream_request(
 
     let mut parser = SseByteParser::default();
     let mut hl_cache = crate::markdown::HighlightCache::default();
-    let mut full_md = String::new();
+    let mut full_md = crate::core::ZeroizeString::default();
     let mut last_render: Option<Instant> = None;
     let mut render_every = RENDER_MIN;
     let mut last_rendered_len: usize = 0;
@@ -834,7 +989,7 @@ async fn stream_request(
             Err(e) => {
                 return finish_interrupted(
                     core,
-                    &full_md,
+                    full_md.as_str(),
                     format!("stream read failed: {e}"),
                     &mut hl_cache,
                 );
@@ -848,7 +1003,7 @@ async fn stream_request(
             }
             match ev {
                 SseEvent::Chunk(text) => {
-                    full_md.push_str(&text);
+                    full_md.0.push_str(&text);
                     got_chunk = true;
                 }
                 SseEvent::Reasoning(n) => {
@@ -856,24 +1011,28 @@ async fn stream_request(
                     got_reasoning = true;
                 }
                 SseEvent::Done => {
-                    if full_md.trim().is_empty() {
+                    if full_md.as_str().trim().is_empty() {
                         return Err(EMPTY_RESPONSE_ERR.into());
                     }
-                    if !full_md.is_empty()
-                        && full_md.len() != last_rendered_len
+                    if !full_md.as_str().is_empty()
+                        && full_md.as_str().len() != last_rendered_len
                         && core.stream_gen.load(Ordering::SeqCst) == my_gen
                     {
-                        let doc =
-                            crate::markdown::parse_markdown_with_cache(&full_md, &mut hl_cache);
-                        emit_stream_doc(core, &full_md, doc);
+                        let doc = crate::markdown::parse_markdown_with_cache(
+                            full_md.as_str(),
+                            &mut hl_cache,
+                        );
+                        emit_stream_doc(core, full_md.as_str(), doc);
                     }
                     return Ok(());
                 }
-                SseEvent::Error(msg) => return finish_interrupted(core, &full_md, msg, &mut hl_cache),
+                SseEvent::Error(msg) => {
+                    return finish_interrupted(core, full_md.as_str(), msg, &mut hl_cache);
+                }
             }
         }
         if got_reasoning
-            && full_md.is_empty()
+            && full_md.as_str().is_empty()
             && last_reasoning_emit.is_none_or(|t| t.elapsed() >= RENDER_MAX)
             && core.stream_gen.load(Ordering::SeqCst) == my_gen
         {
@@ -886,10 +1045,11 @@ async fn stream_request(
         {
             // back off so full re-render stays <= ~25% of wall time
             let started = Instant::now();
-            let doc = crate::markdown::parse_markdown_with_cache(&full_md, &mut hl_cache);
+            let doc =
+                crate::markdown::parse_markdown_with_cache(full_md.as_str(), &mut hl_cache);
             render_every = (started.elapsed() * 4).clamp(RENDER_MIN, RENDER_MAX);
-            emit_stream_doc(core, &full_md, doc);
-            last_rendered_len = full_md.len();
+            emit_stream_doc(core, full_md.as_str(), doc);
+            last_rendered_len = full_md.as_str().len();
             last_render = Some(Instant::now());
         }
     }
@@ -900,24 +1060,26 @@ async fn stream_request(
         }
         match ev {
             SseEvent::Chunk(text) => {
-                full_md.push_str(&text);
+                full_md.0.push_str(&text);
             }
             SseEvent::Reasoning(_) => {}
             SseEvent::Done => break,
-            SseEvent::Error(msg) => return finish_interrupted(core, &full_md, msg, &mut hl_cache),
+            SseEvent::Error(msg) => {
+                return finish_interrupted(core, full_md.as_str(), msg, &mut hl_cache);
+            }
         }
     }
 
-    if full_md.trim().is_empty() {
+    if full_md.as_str().trim().is_empty() {
         return Err(EMPTY_RESPONSE_ERR.into());
     }
 
-    if !full_md.is_empty()
-        && full_md.len() != last_rendered_len
+    if !full_md.as_str().is_empty()
+        && full_md.as_str().len() != last_rendered_len
         && core.stream_gen.load(Ordering::SeqCst) == my_gen
     {
-        let doc = crate::markdown::parse_markdown_with_cache(&full_md, &mut hl_cache);
-        emit_stream_doc(core, &full_md, doc);
+        let doc = crate::markdown::parse_markdown_with_cache(full_md.as_str(), &mut hl_cache);
+        emit_stream_doc(core, full_md.as_str(), doc);
     }
 
     Ok(())
@@ -1408,7 +1570,7 @@ mod tests {
             system_prompt: "sys".into(),
             ..Settings::default()
         };
-        let bytes = serialize_chat_request_bytes(&s, "YWJj").unwrap();
+        let bytes = serialize_chat_request_bytes(&s, UserInput::Image("YWJj")).unwrap();
         let val: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(val["model"], "m-vision");
         assert_eq!(val["stream"], true);
@@ -1418,6 +1580,243 @@ mod tests {
         assert_eq!(
             val["messages"][1]["content"][1]["image_url"]["url"],
             "data:image/jpeg;base64,YWJj"
+        );
+    }
+
+    #[test]
+    fn text_payload_is_text_only_and_uses_active_preset() {
+        let s = Settings {
+            system_prompt: "sys".into(),
+            active_preset: Some(0),
+            ..Settings::default()
+        };
+        let bytes = serialize_chat_request_bytes(&s, UserInput::Text("hello")).unwrap();
+        let raw = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!raw.contains("image_url"));
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["stream"], true);
+        assert_eq!(val["messages"][0]["role"], "system");
+        assert_eq!(val["messages"][0]["content"], crate::settings::DEFAULT_PRESETS[0].1);
+        assert_eq!(val["messages"][1]["role"], "user");
+        assert_eq!(val["messages"][1]["content"], "hello");
+    }
+
+    #[test]
+    fn followup_payload_with_capture_and_prev_answer_preserves_image_and_roles() {
+        let s = Settings {
+            model: " m-vision ".into(),
+            reasoning_effort: "high".into(),
+            system_prompt: "sys".into(),
+            ..Settings::default()
+        };
+        let bytes = serialize_chat_request_bytes(
+            &s,
+            UserInput::FollowUp {
+                base64_jpeg: Some("YWJj"),
+                prev_answer: Some("Step 1"),
+                prompt: "Explain step 1",
+            },
+        )
+        .unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["model"], "m-vision");
+        assert_eq!(val["stream"], true);
+        assert_eq!(val["reasoning_effort"], "high");
+        let msgs = val["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[0]["content"], "sys");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[1]["content"][0]["text"], "Analyze this screenshot.");
+        assert_eq!(
+            msgs[1]["content"][1]["image_url"]["url"],
+            "data:image/jpeg;base64,YWJj"
+        );
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["content"], "Step 1");
+        assert_eq!(msgs[3]["role"], "user");
+        assert_eq!(msgs[3]["content"], "Explain step 1");
+    }
+
+    #[test]
+    fn followup_payload_with_capture_without_prev_answer_sends_prompt_with_image() {
+        let s = Settings {
+            system_prompt: "sys".into(),
+            ..Settings::default()
+        };
+        let bytes = serialize_chat_request_bytes(
+            &s,
+            UserInput::FollowUp {
+                base64_jpeg: Some("YWJj"),
+                prev_answer: None,
+                prompt: "Only final value",
+            },
+        )
+        .unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        let msgs = val["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[1]["content"][0]["text"], "Only final value");
+        assert_eq!(
+            msgs[1]["content"][1]["image_url"]["url"],
+            "data:image/jpeg;base64,YWJj"
+        );
+    }
+
+    #[test]
+    fn followup_payload_text_only_with_prev_answer_omits_image_url() {
+        let s = Settings {
+            system_prompt: "sys".into(),
+            ..Settings::default()
+        };
+        let bytes = serialize_chat_request_bytes(
+            &s,
+            UserInput::FollowUp {
+                base64_jpeg: None,
+                prev_answer: Some("Prev"),
+                prompt: "Shorter",
+            },
+        )
+        .unwrap();
+        let raw = String::from_utf8(bytes.clone()).unwrap();
+        assert!(!raw.contains("image_url"));
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        let msgs = val["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0]["role"], "system");
+        assert_eq!(msgs[1]["role"], "user");
+        assert_eq!(msgs[2]["role"], "assistant");
+        assert_eq!(msgs[2]["content"], "Prev");
+        assert_eq!(msgs[3]["role"], "user");
+        assert_eq!(msgs[3]["content"], "Shorter");
+    }
+
+    #[test]
+    fn followup_payload_blank_prev_answer_and_prompt_only_fall_back() {
+        let s = Settings {
+            system_prompt: "sys".into(),
+            ..Settings::default()
+        };
+        let bytes_img = serialize_chat_request_bytes(
+            &s,
+            UserInput::FollowUp {
+                base64_jpeg: Some("YWJj"),
+                prev_answer: Some("   "),
+                prompt: "Clarify",
+            },
+        )
+        .unwrap();
+        let val_img: Value = serde_json::from_slice(&bytes_img).unwrap();
+        let msgs_img = val_img["messages"].as_array().unwrap();
+        assert_eq!(msgs_img.len(), 2);
+        assert_eq!(msgs_img[1]["content"][0]["text"], "Clarify");
+
+        let bytes_plain = serialize_chat_request_bytes(
+            &s,
+            UserInput::FollowUp {
+                base64_jpeg: None,
+                prev_answer: Some(" \t "),
+                prompt: "Hello",
+            },
+        )
+        .unwrap();
+        let val_plain: Value = serde_json::from_slice(&bytes_plain).unwrap();
+        let msgs_plain = val_plain["messages"].as_array().unwrap();
+        assert_eq!(msgs_plain.len(), 2);
+        assert_eq!(msgs_plain[1]["role"], "user");
+        assert_eq!(msgs_plain[1]["content"], "Hello");
+    }
+
+    #[test]
+    fn retry_and_followup_drop_cloned_capture_arc_and_preserve_last_capture() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let s = Settings {
+            base_url: String::new(),
+            ..Settings::default()
+        };
+        let core = AppCore::new(rt.handle().clone(), s, false);
+        let cap = Arc::new("img64".to_string());
+        let weak = Arc::downgrade(&cap);
+        *core.last_capture.lock().unwrap() = Some(Arc::clone(&cap));
+
+        start_retry_stream(Arc::clone(&core));
+        start_followup_stream(
+            Arc::clone(&core),
+            Some(Arc::clone(&cap)),
+            Some("prev".into()),
+            "next".into(),
+        );
+        drop(cap);
+
+        let guard = core.last_capture.lock().unwrap();
+        assert!(guard.is_some());
+        assert_eq!(Arc::strong_count(guard.as_ref().unwrap()), 1);
+        drop(guard);
+
+        core.clear_capture_ram();
+        assert!(weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn image_mime_for_base64_detects_png_and_defaults_to_jpeg() {
+        let png_img = image::RgbImage::from_pixel(32, 32, image::Rgb([10, 20, 30]));
+        let png_b64 = crate::capture::encode_snip_rgb_to_base64(png_img).unwrap();
+        let jpeg_img = image::RgbImage::from_pixel(32, 32, image::Rgb([10, 20, 30]));
+        let jpeg_b64 = crate::capture::encode_rgb_to_jpeg_base64(jpeg_img).unwrap();
+
+        assert_eq!(image_mime_for_base64(&png_b64), "image/png");
+        assert_eq!(image_mime_for_base64(&jpeg_b64), "image/jpeg");
+        assert_eq!(image_mime_for_base64("YWJj"), "image/jpeg");
+        assert_eq!(image_mime_for_base64(""), "image/jpeg");
+    }
+
+    #[test]
+    fn serialize_chat_request_bytes_emits_png_data_uri_for_image_and_followup() {
+        let s = Settings {
+            system_prompt: "sys".into(),
+            ..Settings::default()
+        };
+        let png_img = image::RgbImage::from_pixel(16, 16, image::Rgb([255, 255, 255]));
+        let png_b64 = crate::capture::encode_snip_rgb_to_base64(png_img).unwrap();
+        let expected_uri = format!("data:image/png;base64,{png_b64}");
+
+        let img_bytes = serialize_chat_request_bytes(&s, UserInput::Image(&png_b64)).unwrap();
+        let img_val: Value = serde_json::from_slice(&img_bytes).unwrap();
+        assert_eq!(
+            img_val["messages"][1]["content"][1]["image_url"]["url"],
+            expected_uri
+        );
+
+        let fu_prev_bytes = serialize_chat_request_bytes(
+            &s,
+            UserInput::FollowUp {
+                base64_jpeg: Some(&png_b64),
+                prev_answer: Some("prev"),
+                prompt: "more",
+            },
+        )
+        .unwrap();
+        let fu_prev_val: Value = serde_json::from_slice(&fu_prev_bytes).unwrap();
+        assert_eq!(
+            fu_prev_val["messages"][1]["content"][1]["image_url"]["url"],
+            expected_uri
+        );
+
+        let fu_no_prev_bytes = serialize_chat_request_bytes(
+            &s,
+            UserInput::FollowUp {
+                base64_jpeg: Some(&png_b64),
+                prev_answer: None,
+                prompt: "more",
+            },
+        )
+        .unwrap();
+        let fu_no_prev_val: Value = serde_json::from_slice(&fu_no_prev_bytes).unwrap();
+        assert_eq!(
+            fu_no_prev_val["messages"][1]["content"][1]["image_url"]["url"],
+            expected_uri
         );
     }
 }

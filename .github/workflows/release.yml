@@ -1,0 +1,36 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+      - name: Package Mark.exe and SHA-256 checksum
+        shell: pwsh
+        run: |
+          Copy-Item -Force target/release/mark.exe Mark.exe
+          $hash = (Get-FileHash -Algorithm SHA256 -Path Mark.exe).Hash.ToLowerInvariant()
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location).Path "Mark.exe.sha256"), "$hash  Mark.exe`n")
+          Get-Content Mark.exe.sha256
+      - uses: softprops/action-gh-release@v2
+        with:
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          files: |
+            Mark.exe
+            Mark.exe.sha256
