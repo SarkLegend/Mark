@@ -1,6 +1,4 @@
-node_modules/
-dist/
-src-tauri/target/
+target/
 settings.json
 settings.json.tmp
 *.exe

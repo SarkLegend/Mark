@@ -1,40 +1,50 @@
 # Mark — Agent Handoff Guide
 
-Portable Windows stealth AI visual overlay (`C:\Mark`). Single-binary Tauri v2 + native Win32 Rust app with static embedded UI (zero Node, npm, TypeScript, or Vite).
+Portable Windows stealth AI visual overlay (`C:\Mark`). Single-process native Win32 + Direct2D/DirectWrite Rust GUI binary (zero Tauri, zero WebView2, zero Node/npm/TypeScript).
 
 ## Architecture
 
-- **Entry & App State**: [src-tauri/src/main.rs](src-tauri/src/main.rs) -> [src-tauri/src/lib.rs](src-tauri/src/lib.rs)
-  - `AppState`: `settings` (`Mutex<Settings>`), `interactive` (`AtomicBool`, starts `false` = Stealth), `active_stream` (`AbortHandle`), `stream_gen` (`AtomicU64`), `snip_escape_registered` (`AtomicBool`), `shortcuts_suspended` (`AtomicBool`), `tray_visible` (`AtomicBool`, starts `true`), `discovered_efforts` (`Mutex<HashMap<String, Vec<String>>>`), `sync_gen` (`AtomicU64`), `ui` (`Mutex<ui::UiState>`), `has_api_key` (`AtomicBool`), `last_capture` (`Mutex<Option<String>>`).
-  - Global hotkeys (`Ctrl+Alt+S` full capture, `Ctrl+Alt+A` region snip, `Ctrl+Alt+H` show/hide, `Ctrl+Alt+I` stealth/interactive mode, `Ctrl+Alt+Up/Down` scroll, `Ctrl+Alt+X` cancel/clear, `Ctrl+Alt+T` show/hide tray icon) + tray icon (`Show / Hide`, `Toggle Stealth / Interactive`, `Hide Tray Icon`, `Quit`).
-  - `validate_hotkeys` rejects invalid syntax and duplicate shortcuts before `unregister_all()`, `register_shortcuts_startup` isolates startup conflicts into `ui.error` without aborting valid hotkeys, `validate_external_url` accepts case-insensitive `http`/`https` while rejecting hostless/invalid-port URLs, `ui_sync_models` (`!quiet`) surfaces explicit URL validation hints, and `ui_save_settings` validates non-empty `base_url`, preserves saved credentials when untouched or after keyring-read failures (`ApiKeyAction`), and rolls back disk/hotkeys on failure.
-  - IPC commands: `ui_bootstrap`, `ui_open_settings`, `ui_close_settings`, `ui_hotkey_capture`, `ui_dismiss_error`, `ui_select_provider`, `ui_resolve_efforts`, `ui_sync_models`, `ui_save_settings`, `copy_text`, `copy_last_response`, `trigger_capture_full`, `trigger_capture_snip`, `retry_last_capture`, `default_hotkeys`, `cancel_stream`, `toggle_interactive_mode`, `open_external_url`.
-  - Events emitted to `"main"`: `ui-state`, `models-synced`, `ai-start`, `ai-html`, `ai-done`, `ai-clear`, `mode-changed`, `scroll-overlay`.
-- **Rust UI Engine & Stylesheet**: [src-tauri/src/ui.rs](src-tauri/src/ui.rs), [src-tauri/src/ui_style.rs](src-tauri/src/ui_style.rs)
-  - Owns the UI state machine (`UiState`, `UiSnapshot`), Settings/provider/sync ViewModels, HTML shell & fragment rendering (escaped via `markdown::escape_html`), hotkey error detection, and the full CSS stylesheet (`ui_style::render_css()`) with one canonical `[hidden] { display: none !important; }` rule.
-- **Win32 Stealth Window**: [src-tauri/src/stealth.rs](src-tauri/src/stealth.rs)
-  - Manages `"main"` via direct Win32 calls (`GWL_EXSTYLE`, `ShowWindow(SW_HIDE / SW_SHOWNOACTIVATE)`, `SetForegroundWindow`, `SetWindowDisplayAffinity(..., 0x11)` = `WDA_EXCLUDEFROMCAPTURE`) and native UTF-16 Win32 clipboard writes (`copy_text_to_clipboard`).
-  - Stealth mode sets `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT` and clears `WS_EX_APPWINDOW`.
-- **Native Win32 Region Snip**: [src-tauri/src/snip.rs](src-tauri/src/snip.rs)
-  - Spawns a dedicated OS thread (`mark-snip`) running a raw Win32 GDI `WS_POPUP` overlay (`MarkNativeSnipOverlay`) with `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` and `WDA_EXCLUDEFROMCAPTURE`.
-  - Writes bright + dimmed 32bpp DIBs directly (`write_bgra_pair_into`), serializes concurrent sessions with `SnipGate`/`SnipGuard` generation gating, drops `pending.image` before allocating `back_bmp` and crops directly from the bright BGRA DIB, uses zero-overdraw `subtract_rect` blits, cached `IDC_ARROW` cursor and GDI brushes/pens (including crisp corner brackets and edge-clamped dimensions badge via `place_badge_origin`), hides the top hint while dragging, uses `SW_SHOWNOACTIVATE`, ignores `WM_DPICHANGED` resize, registers temporary global `Escape` while active, and cancels on `Esc` or right-click.
-- **Multi-Monitor Capture & Crop**: [src-tauri/src/capture.rs](src-tauri/src/capture.rs)
-  - Active monitor lookup via `Monitor::from_point` with `i64` `point_in_rect` fallback (safe for negative coordinates on secondary monitors left/above primary).
-  - Crops/converts RGBA or BGRA via single-pass fixed-point box-area downscale (`pixels_rect_to_rgb_scaled`, max width `1600`px), drops source buffers early, encodes JPEG (`quality = 85`) -> base64 in RAM.
-- **Stateless AI Streaming & SSE**: [src-tauri/src/ai.rs](src-tauri/src/ai.rs)
-  - Reuses shared pooled `reqwest` clients (`models_http_client`, `stream_http_client`, 180 s stream read timeout, `http2`/`charset`/`stream` disabled; streams via `resp.chunk()`) for single-turn OpenAI-compatible `POST {base_url}/chat/completions` (`stream: true`) with system prompt + user `[text, image_url]` (no history retained), dropping serialized payload and base64 image before awaiting the stream.
-  - Adds `"reasoning_effort"` (`none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max` / `ultra`) only when not `"default"`.
-  - `SseByteParser` parses buffered lines in `O(N)` per chunk with a `1 MiB` line safety cap, preserves split multi-byte UTF-8 sequences, parses HTTP 200 non-`data:` JSON error/completion payloads on EOF, and bounds non-2xx error body reads (`64 KiB`); `delta.reasoning_content` / `delta.reasoning` surface as a `"Thinking… N chars"` loading status throttled to 250 ms; throttles `markdown::render_markdown_to_html` emits (`ai-html`) adaptively every `40–250 ms` (4× last render cost) plus deduplicated final emit. Mid-stream errors keep the partial answer visible with an inline notice (Copy All keeps clean markdown); empty answers surface an error.
-- **Rust Markdown & Syntax Highlighting**: [src-tauri/src/markdown.rs](src-tauri/src/markdown.rs)
-  - `pulldown-cmark` 0.13 (`ENABLE_TABLES | ENABLE_STRIKETHROUGH | ENABLE_TASKLISTS | ENABLE_MATH`) + `syntect` 5 (`base16-ocean.dark`), warmed up in a background thread at startup (`warm_up`).
-  - Converts `\(...\)` / `\[...\]` outside code spans/fences to `$...$` / `$$...$$`, renders code blocks with a top language header bar + Copy button (`.code-header`, `.code-lang`), emits `<span class="math-inline" data-tex="...">` / `<div class="math-display" data-tex="...">`, escapes raw HTML (`Event::Text`), and strips unsafe link schemes (`javascript:` -> `#`).
-- **Settings & Secrets**: [src-tauri/src/settings.rs](src-tauri/src/settings.rs)
-  - Portable `settings.json` next to the running `.exe` (atomic `.tmp` write + rename). Provider presets (`Hexide` / `eide.pro` / `CoArena` / `Custom`), effort label/option resolution, and hotkey UI specs live in `settings.rs`; defaults: `https://gateway.hexide.fun/v1`, model `deepseek-v4.1-flash-1214`, `reasoningEffort: "default"`, `opacity: 0.82` (`0.40..=0.95`).
-  - API keys stored only in Windows Credential Manager via `keyring` (`service: "mark-ai-overlay"`, per-provider user entries: `hexide-api-key`, `eide-api-key`, `coarena-api-key`, `custom-api-key`).
-- **Static Embedded UI Shell**: [ui/index.html](ui/index.html), [ui/app.js](ui/app.js), [ui/vendor/katex/](ui/vendor/katex/)
-  - Bundled directly via `tauri` `custom-protocol` (`frontendDist: "../ui"` in [src-tauri/tauri.conf.json](src-tauri/tauri.conf.json)). `ui/index.html` is a minimal 14-line host shell (zero `ui/style.css`, zero inline `<style>` tags so release CSP never gets a `style-src` nonce that disables `'unsafe-inline'`); `ui/app.js` injects Rust CSS via constructable `CSSStyleSheet` / `document.adoptedStyleSheets` (with `<style>` fallback), injects HTML from `ui_bootstrap`, mechanically applies Rust `UiSnapshot` state, manages browser-only mechanics (`setSvgHidden`, `#sr-announcer`, `:user-invalid` ARIA sync, `hk-*` hotkey recorder, `command="--copy"`, rAF-coalesced `setHTML(MARKDOWN_SANITIZER)` + offline KaTeX, scroll pinning, and `select:open` Escape guard).
-- **Capabilities & Release Gating**: [src-tauri/build.rs](src-tauri/build.rs), [src-tauri/capabilities/default.json](src-tauri/capabilities/default.json), [src-tauri/capabilities/dev/mcp-bridge.json](src-tauri/capabilities/dev/mcp-bridge.json)
-  - Release profile enables `opt-level = "s"`, fat LTO, `codegen-units = 1`, symbol stripping, `panic = "abort"`, and resolves only `./capabilities/*.json` (`core:default` + `core:window:allow-start-dragging`); debug includes `capabilities/dev/mcp-bridge.json` (`tauri-plugin-mcp-bridge` on port `9223`).
+- **Build & Packaging**: [Cargo.toml](Cargo.toml), [build.rs](build.rs), [mark.rc](mark.rc), [icons/icon.ico](icons/icon.ico)
+  - `embed-resource = "3"` compiles `mark.rc` (icon resource ID `1` + `VERSIONINFO`) into `Mark.exe`.
+  - Release profile: `opt-level = "s"`, fat LTO, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`.
+  - Zero standalone UI/CSS/JS folders; zero debug bridge plugins.
+- **Entry & Window Loop**: [src/main.rs](src/main.rs) -> [src/lib.rs](src/lib.rs)
+  - `main.rs` sets `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2`, acquires `Local\MarkOverlaySingleInstance`, and calls `mark_lib::run()`.
+  - `lib.rs` creates the `MarkOverlayWindow` (`440×560` DIP, min `340×320` DIP, `WS_POPUP` with layered stealth ex-styles), hosts a single `current_thread` `tokio` worker thread solely for `reqwest` streaming, handles `WM_HOTKEY`, `WM_APP_EVENT`, `WM_APP_TRAY`, `WM_NCHITTEST` (6-DIP resize + header drag in Interactive mode), `WM_GETMINMAXINFO`, `WM_DPICHANGED`, `WM_ACTIVATE`, `WM_CAPTURECHANGED`, `WM_TIMER`, mouse/keyboard input, URL/provider validation (`validate_external_url`, `validate_sync_base_url`, `validate_provider_base_url`, `validate_provider_settings`), and `save_settings` with disk/hotkey rollback and `ApiKeyAction` safety.
+- **Shared Core & Event Queue**: [src/core.rs](src/core.rs)
+  - `AppCore` (`Arc<AppCore>`): `hwnd`, `tokio::runtime::Handle`, `UiEvent` queue + `PostMessageW(WM_APP_EVENT)`, `settings`, `active_hotkeys`, `interactive`, `active_stream` (`AbortHandle`), `stream_gen`, `snip_escape_registered`, `shortcuts_suspended`, `tray_visible`, `discovered_efforts`, `sync_gen`, `has_api_key`, `last_capture`, `last_markdown`.
+  - `clear_capture_ram()` zeroizes the in-RAM base64 capture buffer (`bytes.fill(0); std::hint::black_box(&bytes)`) and clears `last_markdown`.
+- **Win32 Stealth Window & Clipboard**: [src/stealth.rs](src/stealth.rs)
+  - Direct Win32 `HWND` management (`GWL_EXSTYLE`, `SW_HIDE`, `SW_SHOWNOACTIVATE`, `SetForegroundWindow`, `SetWindowDisplayAffinity(..., 0x11)` = `WDA_EXCLUDEFROMCAPTURE`).
+  - Keeps `WS_EX_LAYERED` set in both modes so `UpdateLayeredWindow` never loses its alpha surface; toggles only `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` (Stealth sets `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT` and clears `WS_EX_APPWINDOW`).
+  - UTF-16 Win32 clipboard write (`copy_text_to_clipboard`) and read (`read_text_from_clipboard`, `\r\n` -> `\n`), plus `SingleInstanceGuard` (`Local\MarkOverlaySingleInstance`).
+- **Global Hotkeys**: [src/hotkeys.rs](src/hotkeys.rs)
+  - Win32 `RegisterHotKey` / `UnregisterHotKey` bound to main `HWND`: IDs `1..=8` (`Ctrl+Alt+S` full capture, `Ctrl+Alt+A` region snip, `Ctrl+Alt+H` show/hide, `Ctrl+Alt+I` stealth/interactive mode, `Ctrl+Alt+Up/Down` scroll with key repeat, `Ctrl+Alt+X` cancel/clear, `Ctrl+Alt+T` show/hide tray icon) + ID `9` temporary global `Escape` while snip is active.
+  - Rejects invalid syntax, bare keys (except `F1–F24`), and duplicate `(mods, vk)` before unregistering; startup conflict fallback skips already-reserved combos; `MOD_NOREPEAT` on non-scroll hotkeys; `combo_from_vk` backs the Settings hotkey recorder.
+- **System Tray**: [src/tray.rs](src/tray.rs)
+  - Win32 `Shell_NotifyIconW` + `CreatePopupMenu` / `TrackPopupMenu` (`Show / Hide`, `Toggle Stealth / Interactive`, `Hide Tray Icon`, `Quit`), icon resource ID `1` with `IDI_APPLICATION` fallback, and `TaskbarCreated` recovery.
+- **Native Win32 Region Snip**: [src/snip.rs](src/snip.rs)
+  - Dedicated OS thread (`mark-snip`) running a raw Win32 GDI `WS_POPUP` overlay (`MarkNativeSnipOverlay`) with `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` and `WDA_EXCLUDEFROMCAPTURE`.
+  - Dual 32bpp DIBs (`write_bgra_pair_into`), `SnipGate`/`SnipGuard` generation serialization, early drop of `pending.image` before allocating `back_bmp`, direct crop from the bright BGRA DIB, zero-overdraw `subtract_rect` blits, corner brackets, clamped dimensions badge (`place_badge_origin`), `SW_SHOWNOACTIVATE`, ignores `WM_DPICHANGED` resize, temporary global `Escape` via `UiEvent::SnipEscape`, cancels on `Esc` or right-click.
+- **Multi-Monitor Capture & Crop**: [src/capture.rs](src/capture.rs)
+  - Active monitor lookup via `Monitor::from_point` with `i64` `point_in_rect` fallback (safe for negative coordinates).
+  - Fused fixed-point box-area downscale (`pixels_rect_to_rgb_scaled`, max width `1600` px) from RGBA/BGRA to RGB, JPEG (`quality = 85`) -> base64 strictly in RAM.
+- **Stateless AI Streaming & SSE**: [src/ai.rs](src/ai.rs)
+  - Shared pooled `reqwest` clients (`models_http_client`, `stream_http_client`, 180 s read timeout) on `core.runtime` for single-turn OpenAI-compatible `POST {base_url}/chat/completions` (`stream: true`). Drops serialized payload and base64 image before awaiting stream.
+  - `SseByteParser`: `O(N)` line framing, `1 MiB` line safety cap, split UTF-8 preservation, EOF non-SSE JSON error/completion fallback, `64 KiB` non-2xx error body cap, throttled `Thinking… N chars` reasoning deltas (250 ms), adaptive 40–250 ms `markdown::parse_markdown_with_cache` emits (`UiEvent::StreamDoc`), mid-stream partial answer preservation with clean Copy All markdown.
+- **Native Markdown AST & Pretty Math**: [src/markdown.rs](src/markdown.rs)
+  - `pulldown-cmark` 0.13 (no HTML renderer) + `syntect` 5 (`base16-ocean.dark`, lazy-loaded on first code block to minimize idle RAM) producing `MarkdownDoc` AST + styled `CodeSpan` lines with incremental `HighlightCache`.
+  - Pure-Rust `format_latex_pretty` + `split_simple_fraction` for TeX-to-Unicode math (`Cambria Math` runs and centered stacked fractions for display math). Raw HTML stays literal text; unsafe link schemes are stripped via `is_safe_url`.
+- **UI State Machine & Controls**: [src/ui_state.rs](src/ui_state.rs)
+  - `UiState` view precedence (`Settings` > `Error` > `Output` > `Loading` > `Empty`), `ScrollState` (40-DIP auto-follow pinning), `TextFieldState` (UTF-8 safe, UTF-16 offset conversion for DirectWrite, masking, selection, clipboard copy/cut/paste), `SettingsFormState`, `HitRegion`/`HitId`.
+- **Direct2D Software Renderer**: [src/render.rs](src/render.rs)
+  - `ID2D1DCRenderTarget` (`D2D1_RENDER_TARGET_TYPE_SOFTWARE`) + DirectWrite (`Segoe UI`, `Consolas`, `Cambria Math`) + `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE` -> 32bpp top-down DIB presented via `UpdateLayeredWindow(ULW_ALPHA)`.
+  - All DirectWrite `DWRITE_TEXT_RANGE` offsets are strictly UTF-16 code units.
+  - Renders Header, Footer, Empty, Loading, Error, rich Output (headings, lists, task checkboxes, blockquotes, wrapped `syntect` code blocks + Copy buttons, GFM tables, clickable validated links, display math), Settings (clipped above sticky Cancel/Save bar, provider/effort/filterable-models dropdowns, opacity slider `0.40..=0.95`, collapsible 8-hotkey recorder), scrollbar (track + thumb), and `Latest` pill.
+  - Zero idle timers: `TIMER_ANIM` (33 ms) only while streaming & visible, `TIMER_CARET` (530 ms) only while a text input is focused in Interactive Settings & visible, `TIMER_FEEDBACK` (2000 ms one-shot, re-armed on fire if newer badges remain).
+- **Settings & Secrets**: [src/settings.rs](src/settings.rs)
+  - Portable `settings.json` next to the running `.exe` (atomic `.tmp` write + rename), schema backward-compatible with v0.2.3. Provider presets (`Hexide` / `eide.pro` / `CoArena` / `Custom`), effort option resolution, `ApiKeyAction` keyring-read safety.
+  - API keys stored only in Windows Credential Manager via `keyring` (`service: "mark-ai-overlay"`, entries: `hexide-api-key`, `eide-api-key`, `coarena-api-key`, `custom-api-key`).
 
 ## Commands (PowerShell)
 
@@ -42,23 +52,29 @@ Ensure `$env:USERPROFILE\.cargo\bin` is in `PATH`:
 
 ```powershell
 # Type/compile check (expect 0 errors, 0 warnings)
-cargo check --manifest-path C:\Mark\src-tauri\Cargo.toml
+cargo check --manifest-path C:\Mark\Cargo.toml
 
-# Unit tests (capture, ai, markdown, snip, settings, stealth, hotkeys)
-cargo test --manifest-path C:\Mark\src-tauri\Cargo.toml
+# Lint check (expect 0 errors, 0 warnings)
+cargo clippy --manifest-path C:\Mark\Cargo.toml --all-targets -- -D warnings
 
-# Run debug build with tauri-plugin-mcp-bridge (port 9223)
-cargo run --manifest-path C:\Mark\src-tauri\Cargo.toml
+# Unit tests
+cargo test --manifest-path C:\Mark\Cargo.toml
 
-# Build standalone release .exe (expect 1 manifest warning for debug-only tauri-plugin-mcp-bridge) and update C:\Mark\Mark.exe
-cargo build --release --manifest-path C:\Mark\src-tauri\Cargo.toml
-Copy-Item -Force C:\Mark\src-tauri\target\release\mark.exe C:\Mark\Mark.exe
+# Run debug build
+cargo run --manifest-path C:\Mark\Cargo.toml
+
+# Build standalone release .exe and update C:\Mark\Mark.exe
+cargo build --release --manifest-path C:\Mark\Cargo.toml
+Copy-Item -Force C:\Mark\target\release\mark.exe C:\Mark\Mark.exe
 ```
 
 ## Non-Negotiable Invariants
 
-1. **Do NOT use Tauri's `.set_ignore_cursor_events()`, `.hide()`, `.show()`, or `.set_focus()` on Windows `"main"`** — `tao` asynchronously overwrites `GWL_EXSTYLE` (stripping `WS_EX_TOOLWINDOW` and `WS_EX_NOACTIVATE`) and calls `SW_SHOW` (stealing focus). Always go through `stealth.rs`.
-2. **Re-apply stealth & `WDA_EXCLUDEFROMCAPTURE` around every show/DPI transition** — `"main"` starts `"visible": false`, applies `0x11` + styles before `SW_SHOWNOACTIVATE` and immediately after, and re-applies on `WindowEvent::ScaleFactorChanged`.
-3. **Keep `tauri-plugin-mcp-bridge` debug-only** — must stay under `#[cfg(debug_assertions)]` in `lib.rs` and inside `capabilities/dev/`; release `Mark.exe` must contain zero `mcp-bridge` code or ACLs.
-4. **Never persist screenshots or API keys to disk** — captures live strictly in RAM; API key lives only in Windows Credential Manager; `settings.json`, `*.exe`, and `src-tauri/target/` are `.gitignore`d.
-5. **Never add inline `<style>` tags to `ui/index.html`** — in release builds Tauri injects a `style-src` nonce that disables `'unsafe-inline'`, breaking dynamic `<style>` fallbacks; keep CSS in `src-tauri/src/ui_style.rs` and inject via `adoptedStyleSheets`.
+1. **Zero Tauri, zero WebView2, zero Node/npm/JS** — single-process native Windows GUI binary (`windows_subsystem = "windows"`), portable `Mark.exe` + `settings.json`.
+2. **Keep `WS_EX_LAYERED` set in both modes** — clearing it breaks `UpdateLayeredWindow`. Toggle only `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`; always keep `WS_EX_TOOLWINDOW` and clear `WS_EX_APPWINDOW`.
+3. **Re-apply `WDA_EXCLUDEFROMCAPTURE` (`0x11`)** before and immediately after every `SW_SHOWNOACTIVATE` transition and on `WM_DPICHANGED`. Never steal focus on show.
+4. **Software Direct2D + Grayscale text AA** — keep `D2D1_RENDER_TARGET_TYPE_SOFTWARE` (avoids loading GPU UMD DLLs) and `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE` (avoids ClearType alpha fringes on layered windows).
+5. **Zero idle timers** — kill `TIMER_ANIM`, `TIMER_CARET`, and `TIMER_FEEDBACK` whenever inactive.
+6. **Zero persistence of screenshots or API keys** — captures live strictly in RAM (zeroized on Clear); API keys live only in Windows Credential Manager; `settings.json`, `*.exe`, and `target/` are `.gitignore`d.
+7. **Single instance mutex** — keep `Local\MarkOverlaySingleInstance`.
+8. **`RegisterHotKey` thread affinity** — all hotkey register/unregister calls (including snip Escape) must execute on the main window UI thread.

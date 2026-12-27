@@ -1,8 +1,9 @@
+use crate::ai;
 use crate::capture::{self, PendingSnip};
-use crate::{ai, register_snip_escape, unregister_snip_escape};
+use crate::core::{AppCore, UiEvent};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tauri::AppHandle;
 
 pub(crate) struct SnipGate {
     gen: AtomicU64,
@@ -827,7 +828,7 @@ mod win {
         }
     }
 
-    pub fn open_snip_overlay(app: AppHandle, pending: PendingSnip, gen: u64) -> Result<(), String> {
+    pub fn open_snip_overlay(core: Arc<AppCore>, pending: PendingSnip, gen: u64) -> Result<(), String> {
         let Some(guard) = SNIP_GATE.acquire_for_generation(
             gen,
             Duration::from_millis(500),
@@ -839,8 +840,8 @@ mod win {
         std::thread::Builder::new()
             .name("mark-snip".into())
             .spawn(move || {
-                if let Err(err) = run_snip_loop(&app, pending, guard) {
-                    crate::set_ui_error(&app, err);
+                if let Err(err) = run_snip_loop(&core, pending, guard) {
+                    core.post_event(UiEvent::Error(err));
                 }
             })
             .map_err(|e| format!("failed to spawn snip thread: {e}"))?;
@@ -849,7 +850,7 @@ mod win {
     }
 
     fn run_snip_loop(
-        app: &AppHandle,
+        core: &Arc<AppCore>,
         pending: PendingSnip,
         guard: SnipGuard<'static>,
     ) -> Result<(), String> {
@@ -1043,7 +1044,7 @@ mod win {
             drop(guard);
             return Ok(());
         }
-        register_snip_escape(app);
+        core.post_event(UiEvent::SnipEscape(true));
 
         unsafe {
             let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
@@ -1083,7 +1084,7 @@ mod win {
             .compare_exchange(hwnd_raw, 0, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
-            unregister_snip_escape(app);
+            core.post_event(UiEvent::SnipEscape(false));
         }
 
         let selected = state_box.selected.take();
@@ -1109,7 +1110,7 @@ mod win {
 
         if let Some(rgb) = maybe_rgb {
             let b64 = capture::encode_rgb_to_jpeg_base64(rgb)?;
-            ai::start_stateless_stream(app.clone(), b64);
+            ai::start_stateless_stream(Arc::clone(core), b64);
         }
         Ok(())
     }
@@ -1121,7 +1122,7 @@ mod win {
 
     pub fn post_close_active_hwnd() {}
 
-    pub fn open_snip_overlay(_app: AppHandle, _pending: PendingSnip, _gen: u64) -> Result<(), String> {
+    pub fn open_snip_overlay(_core: Arc<AppCore>, _pending: PendingSnip, _gen: u64) -> Result<(), String> {
         Err("native region snip is only supported on Windows".into())
     }
 }

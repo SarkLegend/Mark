@@ -1,10 +1,9 @@
+use crate::core::{AppCore, UiEvent};
 use crate::settings::{get_api_key_for_provider, provider_display_name, Settings};
-use crate::{stealth, AppState};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Manager};
 
 static MODELS_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 static STREAM_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
@@ -260,16 +259,16 @@ fn parse_non_sse_json_body(raw: &[u8]) -> Option<SseEvent> {
     parse_json_event(&val, true)
 }
 
-pub fn cancel_active_stream(app: &AppHandle, clear_ui: bool) {
-    let state = app.state::<AppState>();
-    state.stream_gen.fetch_add(1, Ordering::SeqCst);
-    if let Ok(mut guard) = state.active_stream.lock() {
+pub fn cancel_active_stream(core: &AppCore, clear_ui: bool) {
+    core.stream_gen.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut guard) = core.active_stream.lock() {
         if let Some(handle) = guard.take() {
             handle.abort();
         }
     }
     if clear_ui {
-        crate::set_stream_cleared(app);
+        core.clear_capture_ram();
+        core.post_event(UiEvent::StreamCleared);
     }
 }
 
@@ -291,34 +290,24 @@ pub fn prepare_stream_endpoint(settings: &Settings) -> Result<String, String> {
     Ok(format!("{valid_url}/chat/completions"))
 }
 
-pub fn start_stateless_stream(app: AppHandle, base64_jpeg: String) {
-    let state = app.state::<AppState>();
-    if let Ok(mut g) = state.last_capture.lock() {
+pub fn start_stateless_stream(core: Arc<AppCore>, base64_jpeg: String) {
+    if let Ok(mut g) = core.last_capture.lock() {
         *g = Some(base64_jpeg.clone());
     }
-    let my_gen = state.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
-    if let Ok(mut guard) = state.active_stream.lock() {
+    let my_gen = core.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Ok(mut guard) = core.active_stream.lock() {
         if let Some(prev) = guard.take() {
             prev.abort();
         }
     }
 
-    let app_show = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        if let Some(main_win) = app_show.get_webview_window("main") {
-            if !main_win.is_visible().unwrap_or(true) {
-                let interactive = app_show
-                    .state::<AppState>()
-                    .interactive
-                    .load(Ordering::SeqCst);
-                let _ = stealth::show_window_no_activate(&main_win, interactive);
-            }
-        }
-    });
+    core.post_event(UiEvent::ShowIfHidden);
+    if let Ok(mut md) = core.last_markdown.lock() {
+        md.clear();
+    }
+    core.post_event(UiEvent::StreamStarted);
 
-    crate::set_stream_started(&app);
-
-    let settings: Settings = state
+    let settings: Settings = core
         .settings
         .lock()
         .map(|s| s.clone())
@@ -327,7 +316,7 @@ pub fn start_stateless_stream(app: AppHandle, base64_jpeg: String) {
     let endpoint_url = match prepare_stream_endpoint(&settings) {
         Ok(url) => url,
         Err(err) => {
-            crate::set_ui_error(&app, err);
+            core.post_event(UiEvent::Error(err));
             return;
         }
     };
@@ -335,61 +324,58 @@ pub fn start_stateless_stream(app: AppHandle, base64_jpeg: String) {
     let api_key = match get_api_key_for_provider(&settings.provider) {
         Ok(k) if !k.trim().is_empty() => k,
         Ok(_) => {
-            let toggle_mode = state
+            let toggle_mode = core
                 .active_hotkeys
                 .lock()
                 .map(|h| h.toggle_mode.clone())
                 .unwrap_or_else(|_| settings.hotkeys.toggle_mode.clone());
-            crate::set_ui_error(
-                &app,
-                format!(
-                    "API key missing for {}. Press {} and open Settings to save your API key.",
-                    provider_display_name(&settings.provider),
-                    toggle_mode
-                ),
-            );
+            core.post_event(UiEvent::Error(format!(
+                "API key missing for {}. Press {} and open Settings to save your API key.",
+                provider_display_name(&settings.provider),
+                toggle_mode
+            )));
             return;
         }
         Err(err) => {
-            crate::set_ui_error(&app, err);
+            core.post_event(UiEvent::Error(err));
             return;
         }
     };
 
-    let app_handle = app.clone();
-    let handle = tauri::async_runtime::spawn(async move {
-        let res = stream_request(
-            &app_handle,
-            my_gen,
-            &endpoint_url,
-            &settings,
-            &api_key,
-            base64_jpeg,
-        )
-        .await;
-        let state = app_handle.state::<AppState>();
-        let is_current = state.stream_gen.load(Ordering::SeqCst) == my_gen;
-        if is_current {
-            if let Ok(mut guard) = state.active_stream.lock() {
-                *guard = None;
+    let core_task = Arc::clone(&core);
+    let handle = core
+        .runtime
+        .spawn(async move {
+            let res = stream_request(
+                &core_task,
+                my_gen,
+                &endpoint_url,
+                &settings,
+                &api_key,
+                base64_jpeg,
+            )
+            .await;
+            let is_current = core_task.stream_gen.load(Ordering::SeqCst) == my_gen;
+            if is_current {
+                if let Ok(mut guard) = core_task.active_stream.lock() {
+                    *guard = None;
+                }
+                if let Err(err) = res {
+                    core_task.post_event(UiEvent::Error(err));
+                } else {
+                    core_task.post_event(UiEvent::StreamFinished);
+                }
             }
-            if let Err(err) = res {
-                crate::set_ui_error(&app_handle, err);
-            } else {
-                crate::set_stream_finished(&app_handle);
-            }
-        }
-    })
-    .inner()
-    .abort_handle();
+        })
+        .abort_handle();
 
-    if let Ok(mut guard) = state.active_stream.lock() {
-        if state.stream_gen.load(Ordering::SeqCst) == my_gen {
+    if let Ok(mut guard) = core.active_stream.lock() {
+        if core.stream_gen.load(Ordering::SeqCst) == my_gen {
             *guard = Some(handle);
         } else {
             handle.abort();
         }
-    };
+    }
 }
 
 pub fn build_chat_payload(settings: &Settings, base64_jpeg: &str) -> Value {
@@ -660,9 +646,20 @@ pub fn format_models_sync_hint(
     }
 }
 
+fn emit_stream_doc(core: &AppCore, full_md: &str, doc: crate::markdown::MarkdownDoc) {
+    if let Ok(mut md) = core.last_markdown.lock() {
+        md.clear();
+        md.push_str(full_md);
+    }
+    core.post_event(UiEvent::StreamDoc {
+        full_md: full_md.to_string(),
+        doc: Arc::new(doc),
+    });
+}
+
 /// Partial answer stays visible with an inline notice; empty answers stay a hard error.
 fn finish_interrupted(
-    app: &AppHandle,
+    core: &AppCore,
     full_md: &str,
     err: String,
     hl_cache: &mut crate::markdown::HighlightCache,
@@ -670,11 +667,11 @@ fn finish_interrupted(
     if full_md.trim().is_empty() {
         return Err(err);
     }
-    let html = crate::markdown::render_markdown_to_html_with_cache(
+    let doc = crate::markdown::parse_markdown_with_cache(
         &interrupted_markdown(full_md, &err),
         hl_cache,
     );
-    crate::set_stream_markdown(app, full_md, html); // Copy All keeps the clean answer
+    emit_stream_doc(core, full_md, doc); // Copy All keeps the clean answer
     Ok(())
 }
 
@@ -687,7 +684,7 @@ fn interrupted_markdown(full_md: &str, err: &str) -> String {
 }
 
 async fn stream_request(
-    app: &AppHandle,
+    core: &AppCore,
     my_gen: u64,
     endpoint_url: &str,
     settings: &Settings,
@@ -733,7 +730,6 @@ async fn stream_request(
 
     let mut parser = SseByteParser::default();
     let mut hl_cache = crate::markdown::HighlightCache::default();
-    let state = app.state::<AppState>();
     let mut full_md = String::new();
     let mut last_render: Option<Instant> = None;
     let mut render_every = RENDER_MIN;
@@ -743,7 +739,7 @@ async fn stream_request(
 
     loop {
         let chunk_res = resp.chunk().await;
-        if state.stream_gen.load(Ordering::SeqCst) != my_gen {
+        if core.stream_gen.load(Ordering::SeqCst) != my_gen {
             return Ok(());
         }
         let bytes = match chunk_res {
@@ -751,7 +747,7 @@ async fn stream_request(
             Ok(None) => break,
             Err(e) => {
                 return finish_interrupted(
-                    app,
+                    core,
                     &full_md,
                     format!("stream read failed: {e}"),
                     &mut hl_cache,
@@ -761,7 +757,7 @@ async fn stream_request(
         let mut got_chunk = false;
         let mut got_reasoning = false;
         for ev in parser.push(&bytes) {
-            if state.stream_gen.load(Ordering::SeqCst) != my_gen {
+            if core.stream_gen.load(Ordering::SeqCst) != my_gen {
                 return Ok(());
             }
             match ev {
@@ -779,42 +775,41 @@ async fn stream_request(
                     }
                     if !full_md.is_empty()
                         && full_md.len() != last_rendered_len
-                        && state.stream_gen.load(Ordering::SeqCst) == my_gen
+                        && core.stream_gen.load(Ordering::SeqCst) == my_gen
                     {
-                        let html =
-                            crate::markdown::render_markdown_to_html_with_cache(&full_md, &mut hl_cache);
-                        crate::set_stream_markdown(app, &full_md, html);
+                        let doc =
+                            crate::markdown::parse_markdown_with_cache(&full_md, &mut hl_cache);
+                        emit_stream_doc(core, &full_md, doc);
                     }
                     return Ok(());
                 }
-                SseEvent::Error(msg) => return finish_interrupted(app, &full_md, msg, &mut hl_cache),
+                SseEvent::Error(msg) => return finish_interrupted(core, &full_md, msg, &mut hl_cache),
             }
         }
         if got_reasoning
             && full_md.is_empty()
             && last_reasoning_emit.is_none_or(|t| t.elapsed() >= RENDER_MAX)
-            && state.stream_gen.load(Ordering::SeqCst) == my_gen
+            && core.stream_gen.load(Ordering::SeqCst) == my_gen
         {
-            crate::set_stream_reasoning(app, reasoning_chars);
+            core.post_event(UiEvent::StreamReasoning(reasoning_chars));
             last_reasoning_emit = Some(Instant::now());
         }
         if got_chunk
             && last_render.is_none_or(|t| t.elapsed() >= render_every)
-            && state.stream_gen.load(Ordering::SeqCst) == my_gen
+            && core.stream_gen.load(Ordering::SeqCst) == my_gen
         {
             // back off so full re-render stays <= ~25% of wall time
             let started = Instant::now();
-            let html =
-                crate::markdown::render_markdown_to_html_with_cache(&full_md, &mut hl_cache);
+            let doc = crate::markdown::parse_markdown_with_cache(&full_md, &mut hl_cache);
             render_every = (started.elapsed() * 4).clamp(RENDER_MIN, RENDER_MAX);
-            crate::set_stream_markdown(app, &full_md, html);
+            emit_stream_doc(core, &full_md, doc);
             last_rendered_len = full_md.len();
             last_render = Some(Instant::now());
         }
     }
 
     for ev in parser.finish() {
-        if state.stream_gen.load(Ordering::SeqCst) != my_gen {
+        if core.stream_gen.load(Ordering::SeqCst) != my_gen {
             return Ok(());
         }
         match ev {
@@ -823,7 +818,7 @@ async fn stream_request(
             }
             SseEvent::Reasoning(_) => {}
             SseEvent::Done => break,
-            SseEvent::Error(msg) => return finish_interrupted(app, &full_md, msg, &mut hl_cache),
+            SseEvent::Error(msg) => return finish_interrupted(core, &full_md, msg, &mut hl_cache),
         }
     }
 
@@ -833,10 +828,10 @@ async fn stream_request(
 
     if !full_md.is_empty()
         && full_md.len() != last_rendered_len
-        && state.stream_gen.load(Ordering::SeqCst) == my_gen
+        && core.stream_gen.load(Ordering::SeqCst) == my_gen
     {
-        let html = crate::markdown::render_markdown_to_html_with_cache(&full_md, &mut hl_cache);
-        crate::set_stream_markdown(app, &full_md, html);
+        let doc = crate::markdown::parse_markdown_with_cache(&full_md, &mut hl_cache);
+        emit_stream_doc(core, &full_md, doc);
     }
 
     Ok(())

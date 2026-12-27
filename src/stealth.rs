@@ -1,5 +1,3 @@
-use tauri::WebviewWindow;
-
 pub const SINGLE_INSTANCE_MUTEX: &str = r"Local\MarkOverlaySingleInstance";
 const WIN32_ERROR_ACCESS_DENIED: u32 = 5;
 const WIN32_ERROR_ALREADY_EXISTS: u32 = 183;
@@ -15,18 +13,23 @@ pub fn encode_utf16_nul(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+pub fn decode_utf16_nul(slice: &[u16]) -> String {
+    let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+    String::from_utf16_lossy(&slice[..end]).replace("\r\n", "\n")
+}
+
 #[cfg(target_os = "windows")]
 mod win {
-    use super::WebviewWindow;
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, GlobalFree, ERROR_ACCESS_DENIED, HANDLE, HWND,
+        CloseHandle, GetLastError, GlobalFree, ERROR_ACCESS_DENIED, HANDLE, HGLOBAL, HWND,
     };
     use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
     };
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+    };
     use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, IsWindowVisible, SetForegroundWindow, SetWindowDisplayAffinity,
@@ -39,34 +42,26 @@ mod win {
     const WDA_EXCLUDEFROMCAPTURE: WINDOW_DISPLAY_AFFINITY = WINDOW_DISPLAY_AFFINITY(0x0000_0011);
     const CF_UNICODETEXT: u32 = 13;
 
-    pub fn extract_hwnd(window: &WebviewWindow) -> Result<HWND, String> {
-        let handle = window
-            .window_handle()
-            .map_err(|e| format!("window_handle failed: {e}"))?;
-        match handle.as_raw() {
-            RawWindowHandle::Win32(h) => Ok(HWND(h.hwnd.get() as *mut core::ffi::c_void)),
-            _ => Err("not a Win32 window handle".into()),
-        }
+    pub fn is_window_visible(hwnd: HWND) -> bool {
+        unsafe { IsWindowVisible(hwnd).as_bool() }
     }
 
-    pub fn apply_capture_exclusion(window: &WebviewWindow) -> Result<(), String> {
-        let hwnd = extract_hwnd(window)?;
+    pub fn apply_capture_exclusion(hwnd: HWND) -> Result<(), String> {
         unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) }
             .map_err(|e| format!("SetWindowDisplayAffinity failed: {e}"))
     }
 
-    pub fn apply_mode(window: &WebviewWindow, interactive: bool) -> Result<(), String> {
-        let _ = window.set_skip_taskbar(true);
-        let hwnd = extract_hwnd(window)?;
+    /// Keep WS_EX_LAYERED set in both modes so UpdateLayeredWindow never loses its alpha surface.
+    pub fn apply_mode(hwnd: HWND, interactive: bool) -> Result<(), String> {
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-            let base = (ex | WS_EX_TOOLWINDOW.0 as isize) & !(WS_EX_APPWINDOW.0 as isize);
-            let stealth_bits =
-                (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) as isize;
+            let base = (ex | (WS_EX_TOOLWINDOW.0 | WS_EX_LAYERED.0) as isize)
+                & !(WS_EX_APPWINDOW.0 as isize);
+            let stealth_only = (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) as isize;
             let next = if interactive {
-                base & !stealth_bits
+                base & !stealth_only
             } else {
-                base | stealth_bits
+                base | stealth_only
             };
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
             let _ = SetWindowPos(
@@ -80,19 +75,17 @@ mod win {
             );
         }
 
-        apply_capture_exclusion(window)
+        apply_capture_exclusion(hwnd)
     }
 
-    pub fn hide_window(window: &WebviewWindow) -> Result<(), String> {
-        let hwnd = extract_hwnd(window)?;
+    pub fn hide_window(hwnd: HWND) -> Result<(), String> {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
         Ok(())
     }
 
-    pub fn focus_window(window: &WebviewWindow) -> Result<(), String> {
-        let hwnd = extract_hwnd(window)?;
+    pub fn focus_window(hwnd: HWND) -> Result<(), String> {
         unsafe {
             if IsWindowVisible(hwnd).as_bool() {
                 let _ = SetForegroundWindow(hwnd);
@@ -101,10 +94,9 @@ mod win {
         Ok(())
     }
 
-    pub fn show_window_no_activate(window: &WebviewWindow, interactive: bool) -> Result<(), String> {
+    pub fn show_window_no_activate(hwnd: HWND, interactive: bool) -> Result<(), String> {
         // Apply stealth bits and WDA_EXCLUDEFROMCAPTURE before showing so zero unmasked frames appear.
-        apply_mode(window, interactive)?;
-        let hwnd = extract_hwnd(window)?;
+        apply_mode(hwnd, interactive)?;
         unsafe {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = SetWindowPos(
@@ -118,7 +110,32 @@ mod win {
             );
         }
         // DWM can reset WDA_EXCLUDEFROMCAPTURE across hide/show transitions, so re-apply immediately.
-        apply_mode(window, interactive)
+        apply_mode(hwnd, interactive)
+    }
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    fn open_clipboard_retry() -> Result<ClipboardGuard, String> {
+        let mut last_err = String::new();
+        for attempt in 0..5 {
+            match unsafe { OpenClipboard(None) } {
+                Ok(()) => return Ok(ClipboardGuard),
+                Err(e) => {
+                    last_err = format!("OpenClipboard failed: {e}");
+                    if attempt < 4 {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                }
+            }
+        }
+        Err(last_err)
     }
 
     pub fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
@@ -128,35 +145,7 @@ mod win {
             .checked_mul(std::mem::size_of::<u16>())
             .ok_or_else(|| "clipboard text too large".to_string())?;
 
-        let mut last_err = String::new();
-        let mut opened = false;
-        for attempt in 0..5 {
-            match unsafe { OpenClipboard(None) } {
-                Ok(()) => {
-                    opened = true;
-                    break;
-                }
-                Err(e) => {
-                    last_err = format!("OpenClipboard failed: {e}");
-                    if attempt < 4 {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                }
-            }
-        }
-        if !opened {
-            return Err(last_err);
-        }
-
-        struct ClipboardGuard;
-        impl Drop for ClipboardGuard {
-            fn drop(&mut self) {
-                unsafe {
-                    let _ = CloseClipboard();
-                }
-            }
-        }
-        let _guard = ClipboardGuard;
+        let _guard = open_clipboard_retry()?;
 
         unsafe { EmptyClipboard() }.map_err(|e| format!("EmptyClipboard failed: {e}"))?;
         let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, byte_len) }
@@ -183,6 +172,29 @@ mod win {
         }
 
         Ok(())
+    }
+
+    pub fn read_text_from_clipboard() -> Result<String, String> {
+        let _guard = open_clipboard_retry()?;
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT) }
+            .map_err(|e| format!("GetClipboardData failed: {e}"))?;
+        let hglobal = HGLOBAL(handle.0);
+        let size_bytes = unsafe { GlobalSize(hglobal) };
+        let u16_len = size_bytes / std::mem::size_of::<u16>();
+        if u16_len == 0 {
+            return Ok(String::new());
+        }
+        let ptr = unsafe { GlobalLock(hglobal) } as *const u16;
+        if ptr.is_null() {
+            return Err("GlobalLock failed".into());
+        }
+        let text = unsafe {
+            let slice = std::slice::from_raw_parts(ptr, u16_len);
+            let s = super::decode_utf16_nul(slice);
+            let _ = GlobalUnlock(hglobal);
+            s
+        };
+        Ok(text)
     }
 
     pub struct SingleInstanceGuard {
@@ -233,7 +245,7 @@ mod win {
 
 #[cfg(not(target_os = "windows"))]
 mod win {
-    use super::WebviewWindow;
+    use windows::Win32::Foundation::HWND;
 
     pub struct SingleInstanceGuard;
 
@@ -250,34 +262,42 @@ mod win {
         Ok(Some(SingleInstanceGuard))
     }
 
-    pub fn apply_mode(window: &WebviewWindow, interactive: bool) -> Result<(), String> {
-        let _ = window.set_skip_taskbar(true);
-        let _ = window.set_ignore_cursor_events(!interactive);
+    pub fn is_window_visible(_hwnd: HWND) -> bool {
+        false
+    }
+
+    pub fn apply_capture_exclusion(_hwnd: HWND) -> Result<(), String> {
         Ok(())
     }
 
-    pub fn hide_window(window: &WebviewWindow) -> Result<(), String> {
-        window.hide().map_err(|e| format!("hide failed: {e}"))
-    }
-
-    pub fn focus_window(window: &WebviewWindow) -> Result<(), String> {
-        let _ = window.set_focus();
+    pub fn apply_mode(_hwnd: HWND, _interactive: bool) -> Result<(), String> {
         Ok(())
     }
 
-    pub fn show_window_no_activate(window: &WebviewWindow, interactive: bool) -> Result<(), String> {
-        let _ = window.show();
-        apply_mode(window, interactive)
+    pub fn hide_window(_hwnd: HWND) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn focus_window(_hwnd: HWND) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn show_window_no_activate(_hwnd: HWND, _interactive: bool) -> Result<(), String> {
+        Ok(())
     }
 
     pub fn copy_text_to_clipboard(_text: &str) -> Result<(), String> {
         Err("clipboard copy is only supported on Windows".into())
     }
+
+    pub fn read_text_from_clipboard() -> Result<String, String> {
+        Err("clipboard paste is only supported on Windows".into())
+    }
 }
 
 pub use win::{
-    apply_mode, copy_text_to_clipboard, focus_window, hide_window, show_window_no_activate,
-    SingleInstanceGuard,
+    apply_capture_exclusion, apply_mode, copy_text_to_clipboard, focus_window, hide_window,
+    is_window_visible, read_text_from_clipboard, show_window_no_activate, SingleInstanceGuard,
 };
 
 pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
@@ -295,9 +315,21 @@ mod tests {
     #[test]
     fn encode_utf16_nul_handles_ascii_cyrillic_emoji_and_empty() {
         assert_eq!(encode_utf16_nul(""), vec![0]);
-        assert_eq!(encode_utf16_nul("abc"), vec![b'a' as u16, b'b' as u16, b'c' as u16, 0]);
+        assert_eq!(
+            encode_utf16_nul("abc"),
+            vec![b'a' as u16, b'b' as u16, b'c' as u16, 0]
+        );
         assert_eq!(encode_utf16_nul("Пр"), vec![0x041F, 0x0440, 0]);
         assert_eq!(encode_utf16_nul("🚀"), vec![0xD83D, 0xDE80, 0]);
+    }
+
+    #[test]
+    fn decode_utf16_nul_stops_at_nul_and_normalizes_crlf() {
+        let mut raw = "a\r\nb".encode_utf16().collect::<Vec<_>>();
+        raw.push(0);
+        raw.extend("ignored".encode_utf16());
+        assert_eq!(decode_utf16_nul(&raw), "a\nb");
+        assert_eq!(decode_utf16_nul(&[0]), "");
     }
 
     #[test]
@@ -318,7 +350,11 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let name = format!(r"Local\MarkSingleInstanceTest_{}_{}", std::process::id(), nanos);
+        let name = format!(
+            r"Local\MarkSingleInstanceTest_{}_{}",
+            std::process::id(),
+            nanos
+        );
 
         let g1 = win::acquire_named_mutex(&name).unwrap();
         assert!(g1.is_some());

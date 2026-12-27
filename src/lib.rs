@@ -1,0 +1,1793 @@
+pub mod ai;
+pub mod capture;
+pub mod core;
+pub mod hotkeys;
+pub mod markdown;
+pub mod render;
+pub mod settings;
+pub mod snip;
+pub mod stealth;
+pub mod tray;
+pub mod ui_state;
+
+pub use stealth::{acquire_single_instance, SingleInstanceGuard};
+
+use crate::core::{AppCore, ModelsSyncResult, UiEvent, WM_APP_EVENT};
+use crate::hotkeys::{set_hotkey_by_key, ShortcutAction};
+use crate::render::{Renderer, HEADER_H};
+use crate::settings::HotkeyConfig;
+use crate::tray::{TrayIcon, IDM_HIDE_TRAY, IDM_QUIT, IDM_SHOW_HIDE, IDM_TOGGLE_MODE, WM_APP_TRAY};
+use crate::ui_state::{
+    DropdownKind, FocusTarget, HitId, ScrollState, SettingsFormState, UiState, ViewKind,
+};
+use std::collections::HashMap;
+use std::mem;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Instant;
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, ReleaseCapture, SetCapture, VK_BACK, VK_CONTROL, VK_DELETE, VK_END, VK_ESCAPE,
+    VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_LWIN, VK_RWIN,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW,
+    RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    SystemParametersInfoW, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE,
+    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED,
+    WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_SETCURSOR, WM_SIZE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
+};
+
+const WINDOW_CLASS: PCWSTR = w!("MarkOverlayWindow");
+const DEFAULT_W_DIP: f32 = 440.0;
+const DEFAULT_H_DIP: f32 = 560.0;
+const MIN_W_DIP: f32 = 340.0;
+const MIN_H_DIP: f32 = 320.0;
+
+const TIMER_ANIM: usize = 1;
+const TIMER_CARET: usize = 2;
+const TIMER_FEEDBACK: usize = 3;
+
+const WM_LBUTTONUP_TRAY: u32 = 0x0202;
+const WM_RBUTTONUP_TRAY: u32 = 0x0205;
+
+pub fn validate_external_url(raw: &str) -> Result<&str, String> {
+    let trimmed = raw.trim();
+    let Some((scheme, after_scheme)) = trimmed.split_once("://") else {
+        return Err("only http:// and https:// URLs are allowed".into());
+    };
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return Err("only http:// and https:// URLs are allowed".into());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("URL contains invalid characters".into());
+    }
+    let authority = after_scheme
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or("");
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, h)| h)
+        .unwrap_or(authority);
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((inside, rest)) = after_open.split_once(']') else {
+            return Err("URL missing host".into());
+        };
+        if inside.is_empty() {
+            return Err("URL missing host".into());
+        }
+        if !rest.is_empty()
+            && !rest
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok())
+        {
+            return Err("URL has invalid port".into());
+        }
+    } else if let Some((host, port)) = host_port.split_once(':') {
+        if host.is_empty() {
+            return Err("URL missing host".into());
+        }
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return Err("URL has invalid port".into());
+        }
+    } else if host_port.is_empty() {
+        return Err("URL missing host".into());
+    }
+    Ok(trimmed)
+}
+
+pub fn validate_sync_base_url(base_url: &str, quiet: bool) -> Result<&str, String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        return Err(if quiet {
+            String::new()
+        } else {
+            "Enter a Base URL (http:// or https://) before syncing models".into()
+        });
+    }
+    validate_external_url(trimmed).map_err(|err| {
+        if quiet {
+            String::new()
+        } else {
+            format!("Invalid Base URL: {err}")
+        }
+    })
+}
+
+pub fn validate_provider_base_url(provider: &str, base_url: &str) -> Result<(), String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        if settings::normalize_provider(provider) == "custom" {
+            return Err("Base URL is required for Custom provider".into());
+        }
+        return Ok(());
+    }
+    validate_external_url(trimmed).map(|_| ())
+}
+
+pub fn validate_provider_settings(provider: &str, base_url: &str, model: &str) -> Result<(), String> {
+    validate_provider_base_url(provider, base_url)?;
+    if settings::normalize_provider(provider) == "custom" && model.trim().is_empty() {
+        return Err("Model is required for Custom provider".into());
+    }
+    Ok(())
+}
+
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let valid = validate_external_url(url)?;
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer.exe")
+            .arg(valid)
+            .spawn()
+            .map_err(|e| format!("open URL failed: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = valid;
+        Err("external URL opening is only supported on Windows".into())
+    }
+}
+
+struct WindowApp {
+    core: Arc<AppCore>,
+    hwnd: HWND,
+    dpi: f32,
+    renderer: Renderer,
+    tray: TrayIcon,
+    taskbar_created_msg: u32,
+    ui: UiState,
+    form: Option<SettingsFormState>,
+    scroll: ScrollState,
+    hover: Option<HitId>,
+    caret_visible: bool,
+    anim_timer_on: bool,
+    caret_timer_on: bool,
+    feedback_timer_on: bool,
+    dragging_field: Option<FocusTarget>,
+    dragging_slider: bool,
+    dirty: bool,
+}
+
+impl WindowApp {
+    fn key_down(vk: i32) -> bool {
+        unsafe { (GetKeyState(vk) as u16 & 0x8000) != 0 }
+    }
+
+    fn client_size(&self) -> (i32, i32) {
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut rc);
+        }
+        ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1))
+    }
+
+    fn px_to_dip(&self, px: i32) -> f32 {
+        px as f32 * 96.0 / self.dpi
+    }
+
+    fn paint_now(&mut self) {
+        self.dirty = false;
+        let (pw, ph) = self.client_size();
+        let settings = self.core.settings.lock().map(|s| s.clone()).unwrap_or_default();
+        let active_hk = self
+            .core
+            .active_hotkeys
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_else(|_| settings.hotkeys.clone());
+        let prev_off = self.scroll.offset_y;
+        let _ = self.renderer.paint(
+            self.hwnd,
+            pw,
+            ph,
+            self.dpi,
+            &self.ui,
+            &settings,
+            &active_hk,
+            self.form.as_ref(),
+            &mut self.scroll,
+            self.hover.as_ref(),
+            self.caret_visible,
+        );
+        if (self.scroll.offset_y - prev_off).abs() > 0.5 {
+            let _ = self.renderer.paint(
+                self.hwnd,
+                pw,
+                ph,
+                self.dpi,
+                &self.ui,
+                &settings,
+                &active_hk,
+                self.form.as_ref(),
+                &mut self.scroll,
+                self.hover.as_ref(),
+                self.caret_visible,
+            );
+        }
+        self.sync_timers();
+    }
+
+    fn sync_timers(&mut self) {
+        let need_anim = self.ui.streaming && stealth::is_window_visible(self.hwnd);
+        if need_anim && !self.anim_timer_on {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_ANIM, 33, None);
+            }
+            self.anim_timer_on = true;
+        } else if !need_anim && self.anim_timer_on {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+            }
+            self.anim_timer_on = false;
+        }
+
+        let need_caret = self.ui.interactive
+            && self.ui.view() == ViewKind::Settings
+            && self
+                .form
+                .as_ref()
+                .is_some_and(|f| matches!(f.focused, Some(FocusTarget::ApiKey | FocusTarget::BaseUrl | FocusTarget::Model | FocusTarget::SystemPrompt)))
+            && stealth::is_window_visible(self.hwnd);
+        if need_caret && !self.caret_timer_on {
+            self.caret_visible = true;
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_CARET, 530, None);
+            }
+            self.caret_timer_on = true;
+        } else if !need_caret && self.caret_timer_on {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_CARET);
+            }
+            self.caret_timer_on = false;
+            self.caret_visible = false;
+        }
+
+        let need_fb = self.ui.copy_all_feedback.is_some() || !self.ui.code_copy_feedback.is_empty();
+        if need_fb && !self.feedback_timer_on {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), TIMER_FEEDBACK, 2000, None);
+            }
+            self.feedback_timer_on = true;
+        } else if !need_fb && self.feedback_timer_on {
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_FEEDBACK);
+            }
+            self.feedback_timer_on = false;
+        }
+    }
+
+    fn set_shortcuts_suspended(&self, active: bool) {
+        if active {
+            if self.core.shortcuts_suspended.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            hotkeys::unregister_all(self.hwnd);
+            self.core.snip_escape_registered.store(false, Ordering::SeqCst);
+        } else {
+            if !self.core.shortcuts_suspended.swap(false, Ordering::SeqCst) {
+                return;
+            }
+            let hk = self
+                .core
+                .active_hotkeys
+                .lock()
+                .map(|h| h.clone())
+                .unwrap_or_default();
+            let (active_hk, _err) = hotkeys::register_shortcuts_startup(self.hwnd, &hk);
+            if let Ok(mut g) = self.core.active_hotkeys.lock() {
+                *g = active_hk;
+            }
+        }
+    }
+
+    fn toggle_visibility(&mut self) {
+        if stealth::is_window_visible(self.hwnd) {
+            self.set_shortcuts_suspended(false);
+            let _ = stealth::hide_window(self.hwnd);
+            self.sync_timers();
+        } else {
+            let interactive = self.core.interactive.load(Ordering::SeqCst);
+            let _ = stealth::show_window_no_activate(self.hwnd, interactive);
+            self.paint_now();
+        }
+    }
+
+    fn toggle_mode(&mut self) {
+        let next = !self.core.interactive.load(Ordering::SeqCst);
+        if stealth::apply_mode(self.hwnd, next).is_ok() {
+            if next {
+                let _ = stealth::focus_window(self.hwnd);
+            } else {
+                self.set_shortcuts_suspended(false);
+                if let Some(f) = self.form.as_mut() {
+                    f.focused = None;
+                    f.open_dropdown = None;
+                }
+            }
+            self.core.interactive.store(next, Ordering::SeqCst);
+            self.ui.interactive = next;
+            self.paint_now();
+        }
+    }
+
+    fn trigger_full_capture(&self) {
+        let core = Arc::clone(&self.core);
+        std::thread::spawn(move || match capture::capture_full_active_monitor_base64() {
+            Ok(b64) => ai::start_stateless_stream(core, b64),
+            Err(err) => core.post_event(UiEvent::Error(err)),
+        });
+    }
+
+    fn trigger_region_snip(&self) {
+        let gen = snip::begin_snip_session();
+        let core = Arc::clone(&self.core);
+        std::thread::spawn(move || {
+            if !snip::is_snip_session_current(gen) {
+                return;
+            }
+            match capture::capture_active_monitor_raw() {
+                Ok(pending) => {
+                    if !snip::is_snip_session_current(gen) {
+                        return;
+                    }
+                    if let Err(err) = snip::open_snip_overlay(Arc::clone(&core), pending, gen) {
+                        core.post_event(UiEvent::Error(err));
+                    }
+                }
+                Err(err) => {
+                    if snip::is_snip_session_current(gen) {
+                        core.post_event(UiEvent::Error(err));
+                    }
+                }
+            }
+        });
+    }
+
+    fn retry_last_capture(&self) {
+        let maybe_b64 = self.core.last_capture.lock().ok().and_then(|g| g.clone());
+        if let Some(b64) = maybe_b64 {
+            let core = Arc::clone(&self.core);
+            std::thread::spawn(move || ai::start_stateless_stream(core, b64));
+        }
+    }
+
+    fn open_settings(&mut self) {
+        let s = self.core.settings.lock().map(|s| s.clone()).unwrap_or_default();
+        let active_hk = self
+            .core
+            .active_hotkeys
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_else(|_| s.hotkeys.clone());
+        let provider = settings::normalize_provider(&s.provider);
+        self.core.sync_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = self.core.discovered_efforts.lock() {
+            g.clear();
+        }
+        let (api_key, key_err) = match settings::get_api_key_for_provider(&provider) {
+            Ok(k) => (k, None),
+            Err(e) => (String::new(), Some(e)),
+        };
+        let mut form = SettingsFormState::from_settings(&s, &active_hk, api_key.clone(), key_err.clone());
+        form.focused = Some(FocusTarget::BaseUrl);
+        if key_err.is_some() {
+            self.ui.key_read_failed_provider = Some(provider.clone());
+        } else {
+            self.ui.key_read_failed_provider = None;
+        }
+        if !s.base_url.trim().is_empty() {
+            self.spawn_models_sync(
+                s.base_url.clone(),
+                provider,
+                s.model.clone(),
+                s.reasoning_effort.clone(),
+                true,
+                (!api_key.trim().is_empty()).then_some(api_key),
+            );
+        }
+        self.form = Some(form);
+        self.ui.show_settings = true;
+        self.scroll.reset();
+        self.paint_now();
+    }
+
+    fn close_settings(&mut self) {
+        self.set_shortcuts_suspended(false);
+        self.ui.show_settings = false;
+        self.ui.key_read_failed_provider = None;
+        self.form = None;
+        self.scroll.reset();
+        self.paint_now();
+    }
+
+    fn spawn_models_sync(
+        &self,
+        base_url: String,
+        provider: String,
+        model: String,
+        preferred_effort: String,
+        quiet: bool,
+        api_key: Option<String>,
+    ) {
+        let rt = self.core.runtime.clone();
+        let core = Arc::clone(&self.core);
+        let my_gen = core.sync_gen.fetch_add(1, Ordering::SeqCst) + 1;
+        rt.spawn(async move {
+            let valid_url = match validate_sync_base_url(&base_url, quiet) {
+                Ok(u) => u.to_string(),
+                Err(hint) => {
+                    if core.sync_gen.load(Ordering::SeqCst) == my_gen {
+                        if let Ok(mut g) = core.discovered_efforts.lock() {
+                            g.clear();
+                        }
+                        let eff = settings::resolve_effort_options(
+                            &provider,
+                            &model,
+                            &preferred_effort,
+                            &HashMap::new(),
+                        );
+                        core.post_event(UiEvent::ModelsSynced(ModelsSyncResult {
+                            stale: false,
+                            models: Vec::new(),
+                            model_efforts: HashMap::new(),
+                            effort_options: eff.options,
+                            selected_effort: eff.selected,
+                            hint,
+                        }));
+                    }
+                    return;
+                }
+            };
+            let key = match api_key {
+                Some(k) if !k.trim().is_empty() => k,
+                _ => settings::get_api_key_for_provider(&provider).unwrap_or_default(),
+            };
+            let res = ai::fetch_provider_models(&valid_url, &key).await;
+            if core.sync_gen.load(Ordering::SeqCst) != my_gen {
+                return;
+            }
+            match res {
+                Ok(info) => {
+                    let eff = settings::resolve_effort_options(
+                        &provider,
+                        &model,
+                        &preferred_effort,
+                        &info.model_efforts,
+                    );
+                    let hint = ai::format_models_sync_hint(
+                        info.models.len(),
+                        &model,
+                        eff.from_api,
+                        quiet,
+                        false,
+                    );
+                    if let Ok(mut g) = core.discovered_efforts.lock() {
+                        *g = info.model_efforts.clone();
+                    }
+                    core.post_event(UiEvent::ModelsSynced(ModelsSyncResult {
+                        stale: false,
+                        models: info.models,
+                        model_efforts: info.model_efforts,
+                        effort_options: eff.options,
+                        selected_effort: eff.selected,
+                        hint,
+                    }));
+                }
+                Err(_) => {
+                    let eff = match core.discovered_efforts.lock() {
+                        Ok(g) => settings::resolve_effort_options(&provider, &model, &preferred_effort, &g),
+                        Err(_) => settings::resolve_effort_options(&provider, &model, &preferred_effort, &HashMap::new()),
+                    };
+                    let hint = ai::format_models_sync_hint(0, &model, false, quiet, true);
+                    core.post_event(UiEvent::ModelsSynced(ModelsSyncResult {
+                        stale: false,
+                        models: Vec::new(),
+                        model_efforts: HashMap::new(),
+                        effort_options: eff.options,
+                        selected_effort: eff.selected,
+                        hint,
+                    }));
+                }
+            }
+        });
+    }
+
+    fn select_provider(&mut self, provider_id: &str) {
+        let Some(f) = self.form.as_mut() else {
+            return;
+        };
+        let plan = settings::plan_provider_switch(provider_id, &f.base_url.text, &f.model.text);
+        self.core.sync_gen.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = self.core.discovered_efforts.lock() {
+            g.clear();
+        }
+        let (api_key, key_err) = match settings::get_api_key_for_provider(&plan.provider) {
+            Ok(k) => (k, None),
+            Err(e) => (String::new(), Some(e)),
+        };
+        f.provider = plan.provider.clone();
+        f.api_key.set_text(api_key.clone());
+        f.api_key_dirty = false;
+        f.key_read_error = key_err.clone();
+        self.ui.key_read_failed_provider = key_err.map(|_| plan.provider.clone());
+        if let Some(url) = plan.base_url {
+            f.base_url.set_text(url);
+        }
+        if let Some(model) = plan.model {
+            f.model.set_text(model);
+        }
+        f.synced_models.clear();
+        f.effort_hint.clear();
+        let eff = settings::resolve_effort_options(
+            &plan.provider,
+            &plan.effective_model,
+            settings::DEFAULT_REASONING_EFFORT,
+            &HashMap::new(),
+        );
+        f.effort_options = eff.options;
+        f.selected_effort = eff.selected;
+        let should_sync = plan.should_sync;
+        let eff_url = plan.effective_url;
+        let eff_model = plan.effective_model;
+        let prov = plan.provider;
+        if should_sync {
+            self.spawn_models_sync(
+                eff_url,
+                prov,
+                eff_model,
+                settings::DEFAULT_REASONING_EFFORT.into(),
+                true,
+                (!api_key.trim().is_empty()).then_some(api_key),
+            );
+        }
+        self.paint_now();
+    }
+
+    fn save_settings(&mut self) {
+        let (next, api_key_opt) = {
+            let Some(f) = self.form.as_ref() else {
+                return;
+            };
+            (f.to_settings(), f.api_key_dirty.then(|| f.api_key.text.clone()))
+        };
+
+        if let Err(err) = validate_provider_settings(&next.provider, &next.base_url, &next.model) {
+            if let Some(f) = self.form.as_mut() {
+                f.status_error = Some(err);
+            }
+            self.set_shortcuts_suspended(false);
+            self.paint_now();
+            return;
+        }
+        if let Err(err) = hotkeys::validate_hotkeys(&next.hotkeys) {
+            if let Some(f) = self.form.as_mut() {
+                f.status_error = Some(err);
+                f.hotkeys_open = true;
+            }
+            self.set_shortcuts_suspended(false);
+            self.paint_now();
+            return;
+        }
+
+        let old = self.core.settings.lock().map(|s| s.clone()).unwrap_or_default();
+        let old_active = self
+            .core
+            .active_hotkeys
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_else(|_| old.hotkeys.clone());
+        let hotkeys_changed = next.hotkeys != old_active;
+
+        if hotkeys_changed {
+            if let Err(err) = hotkeys::register_shortcuts(self.hwnd, &next.hotkeys) {
+                let (restored, _) = hotkeys::register_shortcuts_startup(self.hwnd, &old_active);
+                if let Ok(mut g) = self.core.active_hotkeys.lock() {
+                    *g = restored;
+                }
+                self.core.shortcuts_suspended.store(false, Ordering::SeqCst);
+                if let Some(f) = self.form.as_mut() {
+                    f.status_error = Some(err);
+                    f.hotkeys_open = true;
+                }
+                self.paint_now();
+                return;
+            }
+            if let Ok(mut g) = self.core.active_hotkeys.lock() {
+                *g = next.hotkeys.clone();
+            }
+            self.core.shortcuts_suspended.store(false, Ordering::SeqCst);
+        } else if self.core.shortcuts_suspended.load(Ordering::SeqCst) {
+            self.set_shortcuts_suspended(false);
+        }
+
+        let saved = match settings::save_settings_disk(&next) {
+            Ok(s) => s,
+            Err(err) => {
+                if hotkeys_changed {
+                    let (restored, _) = hotkeys::register_shortcuts_startup(self.hwnd, &old_active);
+                    if let Ok(mut g) = self.core.active_hotkeys.lock() {
+                        *g = restored;
+                    }
+                }
+                if let Some(f) = self.form.as_mut() {
+                    f.status_error = Some(err);
+                }
+                self.paint_now();
+                return;
+            }
+        };
+
+        let read_failed = self
+            .ui
+            .key_read_failed_provider
+            .as_deref()
+            .is_some_and(|p| p == saved.provider);
+        let key_action = settings::plan_api_key_update(api_key_opt.as_deref(), read_failed);
+        let kr_res = match key_action {
+            settings::ApiKeyAction::Keep => Ok(()),
+            settings::ApiKeyAction::Set(k) => settings::save_api_key_for_provider(&saved.provider, k),
+            settings::ApiKeyAction::Delete => settings::save_api_key_for_provider(&saved.provider, ""),
+        };
+        if let Err(err) = kr_res {
+            let _ = settings::save_settings_disk(&old);
+            if hotkeys_changed {
+                let (restored, _) = hotkeys::register_shortcuts_startup(self.hwnd, &old_active);
+                if let Ok(mut g) = self.core.active_hotkeys.lock() {
+                    *g = restored;
+                }
+            }
+            if let Some(f) = self.form.as_mut() {
+                f.status_error = Some(err);
+            }
+            self.paint_now();
+            return;
+        }
+
+        let has_key = match key_action {
+            settings::ApiKeyAction::Set(_) => true,
+            settings::ApiKeyAction::Delete => false,
+            settings::ApiKeyAction::Keep => match settings::get_api_key_for_provider(&saved.provider) {
+                Ok(k) => !k.trim().is_empty(),
+                Err(_) => saved.provider == old.provider && self.core.has_api_key.load(Ordering::SeqCst),
+            },
+        };
+        self.core.has_api_key.store(has_key, Ordering::SeqCst);
+        self.ui.has_api_key = has_key;
+
+        if let Ok(mut g) = self.core.settings.lock() {
+            *g = saved;
+        }
+        self.ui.show_settings = false;
+        self.ui.error = None;
+        self.ui.key_read_failed_provider = None;
+        self.form = None;
+        self.scroll.reset();
+        self.paint_now();
+    }
+
+    fn drain_core_events(&mut self) {
+        let mut need_paint = false;
+        for ev in self.core.drain_events() {
+            match ev {
+                UiEvent::ShowIfHidden => {
+                    if !stealth::is_window_visible(self.hwnd) {
+                        let interactive = self.core.interactive.load(Ordering::SeqCst);
+                        let _ = stealth::show_window_no_activate(self.hwnd, interactive);
+                        need_paint = true;
+                    }
+                }
+                UiEvent::StreamStarted => {
+                    self.ui.show_settings = false;
+                    self.form = None;
+                    self.ui.streaming = true;
+                    self.ui.has_capture = true;
+                    self.ui.reasoning_chars = 0;
+                    self.ui.error = None;
+                    self.ui.last_markdown.clear();
+                    self.ui.doc = None;
+                    self.ui.loading_started_at = Some(Instant::now());
+                    self.ui.code_copy_feedback.clear();
+                    self.scroll.reset();
+                    need_paint = true;
+                }
+                UiEvent::StreamReasoning(n) => {
+                    self.ui.reasoning_chars = n;
+                    need_paint = true;
+                }
+                UiEvent::StreamDoc { full_md, doc } => {
+                    self.ui.last_markdown = full_md;
+                    self.ui.doc = Some(doc);
+                    need_paint = true;
+                }
+                UiEvent::StreamFinished => {
+                    self.ui.streaming = false;
+                    self.ui.loading_started_at = None;
+                    need_paint = true;
+                }
+                UiEvent::StreamCleared => {
+                    self.ui.clear();
+                    self.scroll.reset();
+                    need_paint = true;
+                }
+                UiEvent::Error(err) => {
+                    self.ui.streaming = false;
+                    self.ui.loading_started_at = None;
+                    self.ui.error = Some(err);
+                    need_paint = true;
+                }
+                UiEvent::ModelsSynced(res) => {
+                    if !res.stale {
+                        if let Some(f) = self.form.as_mut() {
+                            f.syncing_models = false;
+                            if !res.models.is_empty() {
+                                f.synced_models = res.models;
+                            }
+                            f.effort_options = res.effort_options;
+                            f.selected_effort = res.selected_effort;
+                            f.effort_hint = res.hint;
+                            need_paint = true;
+                        }
+                    }
+                }
+                UiEvent::SnipEscape(register) => {
+                    if register {
+                        if hotkeys::register_snip_escape(self.hwnd) {
+                            self.core.snip_escape_registered.store(true, Ordering::SeqCst);
+                        }
+                    } else if self.core.snip_escape_registered.swap(false, Ordering::SeqCst) {
+                        hotkeys::unregister_snip_escape(self.hwnd);
+                    }
+                }
+            }
+        }
+        if need_paint {
+            self.paint_now();
+        }
+    }
+
+    fn handle_hotkey(&mut self, id: i32) {
+        if id == hotkeys::SNIP_ESCAPE_ID {
+            snip::cancel_active_snip();
+            return;
+        }
+        let Some(action) = ShortcutAction::from_id(id) else {
+            return;
+        };
+        match action {
+            ShortcutAction::FullCapture => self.trigger_full_capture(),
+            ShortcutAction::RegionSnip => self.trigger_region_snip(),
+            ShortcutAction::ToggleVisibility => self.toggle_visibility(),
+            ShortcutAction::ToggleMode => self.toggle_mode(),
+            ShortcutAction::ScrollUp => {
+                self.scroll.scroll_by(-160.0);
+                self.paint_now();
+            }
+            ShortcutAction::ScrollDown => {
+                self.scroll.scroll_by(160.0);
+                self.paint_now();
+            }
+            ShortcutAction::CancelClear => {
+                snip::cancel_active_snip();
+                ai::cancel_active_stream(&self.core, true);
+            }
+            ShortcutAction::ToggleTray => {
+                let next = !self.tray.is_visible();
+                let _ = self.tray.set_visible(next);
+                self.core.tray_visible.store(next, Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn handle_tray_cmd(&mut self, cmd: usize) {
+        match cmd {
+            IDM_SHOW_HIDE => self.toggle_visibility(),
+            IDM_TOGGLE_MODE => self.toggle_mode(),
+            IDM_HIDE_TRAY => {
+                self.tray.hide();
+                self.core.tray_visible.store(false, Ordering::SeqCst);
+            }
+            IDM_QUIT => unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            },
+            _ => {}
+        }
+    }
+
+    fn hit_at(&self, dx: f32, dy: f32) -> Option<HitId> {
+        self.renderer
+            .last_frame
+            .hits
+            .iter()
+            .rev()
+            .find(|h| h.rect.contains(dx, dy))
+            .map(|h| h.id.clone())
+    }
+
+    fn handle_left_down(&mut self, dx: f32, dy: f32) {
+        // Check scrollbar thumb / track first.
+        if let Some(thumb) = self.renderer.last_frame.thumb_rect {
+            if thumb.contains(dx, dy) {
+                self.scroll.thumb_dragging = Some((dy - thumb.y, thumb.h));
+                unsafe { let _ = SetCapture(self.hwnd); }
+                return;
+            }
+        }
+
+        // Check clickable markdown links in Output.
+        if self.ui.view() == ViewKind::Output {
+            if let Some(url) = self.renderer.hit_test_link(dx, dy) {
+                let _ = open_external_url(&url);
+                return;
+            }
+        }
+
+        let Some(id) = self.hit_at(dx, dy) else {
+            if let Some(f) = self.form.as_mut() {
+                if f.open_dropdown.is_some() {
+                    f.open_dropdown = None;
+                    self.paint_now();
+                }
+            }
+            return;
+        };
+
+        // Close open dropdown when clicking outside it.
+        if !matches!(id, HitId::DropdownOption(_, _)) {
+            if let Some(f) = self.form.as_mut() {
+                if f.open_dropdown.is_some() && !matches!(id, HitId::ProviderDropdown | HitId::EffortDropdown | HitId::ModelsDropdownBtn) {
+                    f.open_dropdown = None;
+                }
+            }
+        }
+
+        let prev_hk_focus = self.form.as_ref().is_some_and(SettingsFormState::is_hotkey_focused);
+
+        match id {
+            HitId::HeaderDrag => {}
+            HitId::ModeToggle => self.toggle_mode(),
+            HitId::Stop => {
+                ai::cancel_active_stream(&self.core, false);
+                self.ui.streaming = false;
+                self.ui.loading_started_at = None;
+                self.paint_now();
+            }
+            HitId::Retry => self.retry_last_capture(),
+            HitId::CopyAll => {
+                let ok = !self.ui.last_markdown.trim().is_empty()
+                    && stealth::copy_text_to_clipboard(&self.ui.last_markdown).is_ok();
+                self.ui.copy_all_feedback = Some((ok, Instant::now()));
+                self.paint_now();
+            }
+            HitId::Clear => {
+                ai::cancel_active_stream(&self.core, true);
+            }
+            HitId::SettingsToggle => {
+                if self.ui.view() == ViewKind::Settings {
+                    self.close_settings();
+                } else {
+                    self.open_settings();
+                }
+            }
+            HitId::OpenSettings => self.open_settings(),
+            HitId::DismissError => {
+                self.ui.error = None;
+                self.paint_now();
+            }
+            HitId::ActionFull => self.trigger_full_capture(),
+            HitId::ActionSnip => self.trigger_region_snip(),
+            HitId::CopyCode(idx) => {
+                let raw = self.ui.doc.as_ref().and_then(|d| find_code_raw(&d.blocks, idx));
+                if let Some(code) = raw {
+                    let ok = stealth::copy_text_to_clipboard(&code).is_ok();
+                    self.ui.code_copy_feedback.insert(idx, (ok, Instant::now()));
+                    self.paint_now();
+                }
+            }
+            HitId::Link(url) => {
+                let _ = open_external_url(&url);
+            }
+            HitId::JumpBottom => {
+                self.scroll.jump_to_bottom();
+                self.paint_now();
+            }
+            HitId::ScrollTrack => {
+                if let Some(track) = self.renderer.last_frame.track_rect {
+                    let frac = ((dy - track.y) / track.h.max(1.0)).clamp(0.0, 1.0);
+                    self.scroll.offset_y = frac * self.scroll.max_offset();
+                    self.scroll.pinned =
+                        (self.scroll.max_offset() - self.scroll.offset_y) <= 40.0;
+                    self.paint_now();
+                }
+            }
+            HitId::ScrollThumb => {}
+            HitId::ProviderDropdown => {
+                if let Some(f) = self.form.as_mut() {
+                    f.open_dropdown = if f.open_dropdown == Some(DropdownKind::Provider) {
+                        None
+                    } else {
+                        Some(DropdownKind::Provider)
+                    };
+                    f.focused = None;
+                }
+                self.paint_now();
+            }
+            HitId::EffortDropdown => {
+                if let Some(f) = self.form.as_mut() {
+                    f.open_dropdown = if f.open_dropdown == Some(DropdownKind::Effort) {
+                        None
+                    } else {
+                        Some(DropdownKind::Effort)
+                    };
+                    f.focused = None;
+                }
+                self.paint_now();
+            }
+            HitId::ModelsDropdownBtn => {
+                if let Some(f) = self.form.as_mut() {
+                    f.open_dropdown = if f.open_dropdown == Some(DropdownKind::SyncedModels) {
+                        None
+                    } else {
+                        Some(DropdownKind::SyncedModels)
+                    };
+                    f.focused = None;
+                }
+                self.paint_now();
+            }
+            HitId::DropdownOption(kind, idx) => {
+                let mut switch_prov: Option<String> = None;
+                if let Some(f) = self.form.as_mut() {
+                    f.open_dropdown = None;
+                    match kind {
+                        DropdownKind::Provider => {
+                            if let Some(p) = settings::PROVIDERS.get(idx) {
+                                switch_prov = Some(p.id.to_string());
+                            }
+                        }
+                        DropdownKind::Effort => {
+                            if let Some(o) = f.effort_options.get(idx) {
+                                f.selected_effort = o.value.clone();
+                            }
+                        }
+                        DropdownKind::SyncedModels => {
+                            if let Some(m) = f.synced_models.get(idx) {
+                                f.model.set_text(m.clone());
+                            }
+                        }
+                    }
+                }
+                if let Some(p) = switch_prov {
+                    self.select_provider(&p);
+                } else {
+                    self.paint_now();
+                }
+            }
+            HitId::ApiKeyInput | HitId::BaseUrlInput | HitId::ModelInput | HitId::SystemPromptInput => {
+                let target = match id {
+                    HitId::ApiKeyInput => FocusTarget::ApiKey,
+                    HitId::BaseUrlInput => FocusTarget::BaseUrl,
+                    HitId::ModelInput => FocusTarget::Model,
+                    _ => FocusTarget::SystemPrompt,
+                };
+                let extend = Self::key_down(VK_SHIFT.0 as i32);
+                if let Some(u16_pos) = self.renderer.hit_test_field_caret(target, dx, dy) {
+                    if let Some(f) = self.form.as_mut() {
+                        f.focused = Some(target);
+                        if let Some(tf) = f.active_text_field_mut() {
+                            let bp = tf.byte_offset_from_display_utf16(u16_pos);
+                            tf.set_caret(bp, extend);
+                        }
+                    }
+                } else if let Some(f) = self.form.as_mut() {
+                    f.focused = Some(target);
+                }
+                self.caret_visible = true;
+                self.dragging_field = Some(target);
+                unsafe { let _ = SetCapture(self.hwnd); }
+                self.paint_now();
+            }
+            HitId::ToggleKeyMask => {
+                if let Some(f) = self.form.as_mut() {
+                    f.api_key.masked = !f.api_key.masked;
+                }
+                self.paint_now();
+            }
+            HitId::SyncModels => {
+                if let Some(f) = self.form.as_mut() {
+                    f.syncing_models = true;
+                    let url = f.base_url.text.clone();
+                    let prov = f.provider.clone();
+                    let model = f.model.text.trim().to_string();
+                    let eff = f.selected_effort.clone();
+                    let key = (!f.api_key.text.trim().is_empty()).then(|| f.api_key.text.trim().to_string());
+                    self.spawn_models_sync(url, prov, model, eff, false, key);
+                }
+                self.paint_now();
+            }
+            HitId::OpacitySlider => {
+                self.dragging_slider = true;
+                unsafe { let _ = SetCapture(self.hwnd); }
+                self.update_slider_from_x(dx);
+                self.paint_now();
+            }
+            HitId::HotkeysToggle => {
+                if let Some(f) = self.form.as_mut() {
+                    f.hotkeys_open = !f.hotkeys_open;
+                    f.focused = None;
+                }
+                self.paint_now();
+            }
+            HitId::ResetHotkeys => {
+                if let Some(f) = self.form.as_mut() {
+                    f.hotkeys = HotkeyConfig::default();
+                }
+                self.paint_now();
+            }
+            HitId::HotkeyInput(idx) => {
+                if let Some(f) = self.form.as_mut() {
+                    f.focused = Some(FocusTarget::Hotkey(idx));
+                }
+                self.set_shortcuts_suspended(true);
+                self.paint_now();
+            }
+            HitId::CancelSettings => self.close_settings(),
+            HitId::SaveSettings => self.save_settings(),
+        }
+
+        let now_hk_focus = self.form.as_ref().is_some_and(SettingsFormState::is_hotkey_focused);
+        if prev_hk_focus && !now_hk_focus {
+            self.set_shortcuts_suspended(false);
+        }
+    }
+
+    fn update_slider_from_x(&mut self, dx: f32) {
+        if let (Some(sr), Some(f)) = (self.renderer.last_frame.slider_rect, self.form.as_mut()) {
+            let t = ((dx - sr.x) / sr.w.max(1.0)).clamp(0.0, 1.0) as f64;
+            let raw = 0.40 + t * (0.95 - 0.40);
+            f.opacity = (raw * 100.0).round() / 100.0;
+        }
+    }
+
+    fn handle_mouse_move(&mut self, dx: f32, dy: f32) {
+        if let Some((grab_off, thumb_h)) = self.scroll.thumb_dragging {
+            if let Some(track) = self.renderer.last_frame.track_rect {
+                let avail = (track.h - thumb_h).max(1.0);
+                let frac = ((dy - grab_off - track.y) / avail).clamp(0.0, 1.0);
+                self.scroll.offset_y = frac * self.scroll.max_offset();
+                self.scroll.pinned = (self.scroll.max_offset() - self.scroll.offset_y) <= 40.0;
+                self.paint_now();
+            }
+            return;
+        }
+        if self.dragging_slider {
+            self.update_slider_from_x(dx);
+            self.paint_now();
+            return;
+        }
+        if let Some(target) = self.dragging_field {
+            if let Some(u16_pos) = self.renderer.hit_test_field_caret(target, dx, dy) {
+                if let Some(f) = self.form.as_mut() {
+                    if let Some(tf) = f.active_text_field_mut() {
+                        let bp = tf.byte_offset_from_display_utf16(u16_pos);
+                        tf.set_caret(bp, true);
+                    }
+                }
+                self.paint_now();
+            }
+            return;
+        }
+
+        let next_hover = if self.ui.view() == ViewKind::Output {
+            if let Some(url) = self.renderer.hit_test_link(dx, dy) {
+                Some(HitId::Link(url))
+            } else {
+                self.hit_at(dx, dy).filter(|h| !matches!(h, HitId::HeaderDrag))
+            }
+        } else {
+            self.hit_at(dx, dy).filter(|h| !matches!(h, HitId::HeaderDrag))
+        };
+        if next_hover != self.hover {
+            self.hover = next_hover;
+            self.paint_now();
+        }
+    }
+
+    fn handle_key_down(&mut self, vk: u32) {
+        if self.ui.view() != ViewKind::Settings {
+            return;
+        }
+        let ctrl = Self::key_down(VK_CONTROL.0 as i32);
+        let alt = Self::key_down(VK_MENU.0 as i32);
+        let shift = Self::key_down(VK_SHIFT.0 as i32);
+        let win = Self::key_down(VK_LWIN.0 as i32) || Self::key_down(VK_RWIN.0 as i32);
+
+        if vk == VK_ESCAPE.0 as u32 {
+            if let Some(f) = self.form.as_mut() {
+                if f.open_dropdown.is_some() {
+                    f.open_dropdown = None;
+                    self.paint_now();
+                    return;
+                }
+            }
+            self.close_settings();
+            return;
+        }
+
+        // Hotkey recorder handling
+        if let Some(FocusTarget::Hotkey(idx)) = self.form.as_ref().and_then(|f| f.focused) {
+            if vk == VK_TAB.0 as u32 {
+                self.set_shortcuts_suspended(false);
+                if let Some(f) = self.form.as_mut() {
+                    f.focused = None;
+                }
+                self.paint_now();
+                return;
+            }
+            if (vk == VK_BACK.0 as u32 || vk == VK_DELETE.0 as u32) && !ctrl && !alt && !shift && !win {
+                if let Some(spec) = settings::HOTKEY_SPECS.get(idx) {
+                    if let Some(f) = self.form.as_mut() {
+                        set_hotkey_by_key(&mut f.hotkeys, spec.key, String::new());
+                    }
+                    self.paint_now();
+                }
+                return;
+            }
+            if let Some(combo) = hotkeys::combo_from_vk(vk, ctrl, alt, shift, win) {
+                if let Some(spec) = settings::HOTKEY_SPECS.get(idx) {
+                    if let Some(f) = self.form.as_mut() {
+                        set_hotkey_by_key(&mut f.hotkeys, spec.key, combo);
+                    }
+                    self.paint_now();
+                }
+            }
+            return;
+        }
+
+        let Some(target) = self.form.as_ref().and_then(|f| f.focused) else {
+            return;
+        };
+
+        // Ctrl shortcuts for text editing
+        if ctrl && !alt {
+            match vk as u8 {
+                b'A' => {
+                    if let Some(tf) = self.form.as_mut().and_then(SettingsFormState::active_text_field_mut) {
+                        tf.select_all();
+                        self.paint_now();
+                    }
+                    return;
+                }
+                b'C' => {
+                    if let Some(tf) = self.form.as_mut().and_then(SettingsFormState::active_text_field_mut) {
+                        let s = tf.selected_text();
+                        if !s.is_empty() && !tf.masked {
+                            let _ = stealth::copy_text_to_clipboard(s);
+                        }
+                    }
+                    return;
+                }
+                b'X' => {
+                    if let Some(f) = self.form.as_mut() {
+                        if let Some(tf) = f.active_text_field_mut() {
+                            let s = tf.selected_text().to_string();
+                            if !s.is_empty() && !tf.masked {
+                                let _ = stealth::copy_text_to_clipboard(&s);
+                            }
+                            if tf.delete_selection() && target == FocusTarget::ApiKey {
+                                f.api_key_dirty = true;
+                            }
+                        }
+                    }
+                    self.paint_now();
+                    return;
+                }
+                b'V' => {
+                    if let Ok(clip) = stealth::read_text_from_clipboard() {
+                        if let Some(f) = self.form.as_mut() {
+                            if let Some(tf) = f.active_text_field_mut() {
+                                tf.insert_str(&clip);
+                            }
+                            if target == FocusTarget::ApiKey {
+                                f.api_key_dirty = true;
+                            }
+                        }
+                        self.paint_now();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(f) = self.form.as_mut() {
+            let mut changed = false;
+            if let Some(tf) = f.active_text_field_mut() {
+                match vk {
+                    k if k == VK_LEFT.0 as u32 => tf.move_left(shift, ctrl),
+                    k if k == VK_RIGHT.0 as u32 => tf.move_right(shift, ctrl),
+                    k if k == VK_HOME.0 as u32 => tf.move_home(shift),
+                    k if k == VK_END.0 as u32 => tf.move_end(shift),
+                    k if k == VK_BACK.0 as u32 => changed = tf.backspace(),
+                    k if k == VK_DELETE.0 as u32 => changed = tf.delete_forward(),
+                    k if k == VK_RETURN.0 as u32 && tf.multiline => {
+                        tf.insert_str("\n");
+                        changed = true;
+                    }
+                    _ => return,
+                }
+            }
+            if changed && target == FocusTarget::ApiKey {
+                f.api_key_dirty = true;
+            }
+            if changed && target == FocusTarget::Model {
+                let model = f.model.text.trim().to_string();
+                let prov = f.provider.clone();
+                let pref = f.selected_effort.clone();
+                let resolved = match self.core.discovered_efforts.lock() {
+                    Ok(map) => settings::resolve_effort_options(&prov, &model, &pref, &map),
+                    Err(_) => settings::resolve_effort_options(&prov, &model, &pref, &HashMap::new()),
+                };
+                f.effort_options = resolved.options;
+                f.selected_effort = resolved.selected;
+            }
+            self.caret_visible = true;
+            self.paint_now();
+        }
+    }
+
+    fn handle_char(&mut self, ch_u16: u16) {
+        if self.ui.view() != ViewKind::Settings {
+            return;
+        }
+        let Some(f) = self.form.as_mut() else {
+            return;
+        };
+        let Some(target) = f.focused else {
+            return;
+        };
+        if matches!(target, FocusTarget::Hotkey(_)) {
+            return;
+        }
+        if Self::key_down(VK_CONTROL.0 as i32) {
+            return;
+        }
+        let Some(ch) = char::from_u32(ch_u16 as u32) else {
+            return;
+        };
+        if ch.is_control() {
+            return;
+        }
+        let mut buf = [0u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        if let Some(tf) = f.active_text_field_mut() {
+            tf.insert_str(s);
+        }
+        if target == FocusTarget::ApiKey {
+            f.api_key_dirty = true;
+        }
+        if target == FocusTarget::Model {
+            let model = f.model.text.trim().to_string();
+            let prov = f.provider.clone();
+            let pref = f.selected_effort.clone();
+            let resolved = match self.core.discovered_efforts.lock() {
+                Ok(map) => settings::resolve_effort_options(&prov, &model, &pref, &map),
+                Err(_) => settings::resolve_effort_options(&prov, &model, &pref, &HashMap::new()),
+            };
+            f.effort_options = resolved.options;
+            f.selected_effort = resolved.selected;
+        }
+        self.caret_visible = true;
+        self.paint_now();
+    }
+
+    fn hit_test_nc(&self, screen_x: i32, screen_y: i32) -> Option<LRESULT> {
+        if !self.ui.interactive {
+            return None;
+        }
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetWindowRect(self.hwnd, &mut rc);
+        }
+        let border = (6.0 * self.dpi / 96.0).round() as i32;
+        let left = screen_x - rc.left < border;
+        let right = rc.right - screen_x < border;
+        let top = screen_y - rc.top < border;
+        let bottom = rc.bottom - screen_y < border;
+        if top && left {
+            return Some(LRESULT(HTTOPLEFT as isize));
+        }
+        if top && right {
+            return Some(LRESULT(HTTOPRIGHT as isize));
+        }
+        if bottom && left {
+            return Some(LRESULT(HTBOTTOMLEFT as isize));
+        }
+        if bottom && right {
+            return Some(LRESULT(HTBOTTOMRIGHT as isize));
+        }
+        if left {
+            return Some(LRESULT(HTLEFT as isize));
+        }
+        if right {
+            return Some(LRESULT(HTRIGHT as isize));
+        }
+        if top {
+            return Some(LRESULT(HTTOP as isize));
+        }
+        if bottom {
+            return Some(LRESULT(HTBOTTOM as isize));
+        }
+
+        let dx = self.px_to_dip(screen_x - rc.left);
+        let dy = self.px_to_dip(screen_y - rc.top);
+        if dy <= HEADER_H && self.hit_at(dx, dy) == Some(HitId::HeaderDrag) {
+            return Some(LRESULT(HTCAPTION as isize));
+        }
+        Some(LRESULT(HTCLIENT as isize))
+    }
+}
+
+fn find_code_raw(blocks: &[crate::markdown::Block], target_idx: usize) -> Option<String> {
+    for b in blocks {
+        match b {
+            crate::markdown::Block::CodeBlock { idx, raw, .. } if *idx == target_idx => {
+                return Some(raw.clone());
+            }
+            crate::markdown::Block::BlockQuote { blocks } => {
+                if let Some(s) = find_code_raw(blocks, target_idx) {
+                    return Some(s);
+                }
+            }
+            crate::markdown::Block::List { items, .. } => {
+                for it in items {
+                    if let Some(s) = find_code_raw(&it.blocks, target_idx) {
+                        return Some(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn loword_i32(lp: LPARAM) -> i32 {
+    ((lp.0 as usize) & 0xFFFF) as u16 as i16 as i32
+}
+
+fn hiword_i32(lp: LPARAM) -> i32 {
+    (((lp.0 as usize) >> 16) & 0xFFFF) as u16 as i16 as i32
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowApp;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let app = &mut *ptr;
+
+    if msg == app.taskbar_created_msg && app.taskbar_created_msg != 0 {
+        app.tray.recreate_if_visible();
+        return LRESULT(0);
+    }
+
+    match msg {
+        WM_APP_EVENT => {
+            app.drain_core_events();
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            app.handle_hotkey(wparam.0 as i32);
+            LRESULT(0)
+        }
+        WM_APP_TRAY => {
+            match lparam.0 as u32 {
+                WM_LBUTTONUP_TRAY => app.toggle_visibility(),
+                WM_RBUTTONUP_TRAY => {
+                    if let Some(cmd) = tray::show_context_menu(hwnd) {
+                        app.handle_tray_cmd(cmd);
+                    }
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            match wparam.0 {
+                TIMER_ANIM => {
+                    app.ui.spinner_phase += 0.08;
+                    app.paint_now();
+                }
+                TIMER_CARET => {
+                    app.caret_visible = !app.caret_visible;
+                    app.paint_now();
+                }
+                TIMER_FEEDBACK => {
+                    let _ = KillTimer(Some(hwnd), TIMER_FEEDBACK);
+                    app.feedback_timer_on = false;
+                    let now_check = |(_, t): &(bool, Instant)| t.elapsed().as_secs_f32() < 2.0;
+                    if app.ui.copy_all_feedback.as_ref().is_some_and(|v| !now_check(v)) {
+                        app.ui.copy_all_feedback = None;
+                    }
+                    app.ui.code_copy_feedback.retain(|_, v| now_check(v));
+                    app.paint_now();
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_NCHITTEST => {
+            if let Some(ht) = app.hit_test_nc(loword_i32(lparam), hiword_i32(lparam)) {
+                return ht;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            let scale = app.dpi / 96.0;
+            mmi.ptMinTrackSize.x = (MIN_W_DIP * scale).round() as i32;
+            mmi.ptMinTrackSize.y = (MIN_H_DIP * scale).round() as i32;
+            LRESULT(0)
+        }
+        WM_DPICHANGED => {
+            let new_dpi = ((wparam.0 & 0xFFFF) as u16) as f32;
+            if new_dpi > 0.0 {
+                app.dpi = new_dpi;
+            }
+            let suggested = &*(lparam.0 as *const RECT);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                suggested.left,
+                suggested.top,
+                suggested.right - suggested.left,
+                suggested.bottom - suggested.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let interactive = app.core.interactive.load(Ordering::SeqCst);
+            let _ = stealth::apply_mode(hwnd, interactive);
+            app.paint_now();
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            app.paint_now();
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                let had_hk = app.form.as_ref().is_some_and(SettingsFormState::is_hotkey_focused);
+                if had_hk {
+                    app.set_shortcuts_suspended(false);
+                }
+                if let Some(f) = app.form.as_mut() {
+                    if f.is_hotkey_focused() {
+                        f.focused = None;
+                    }
+                    f.open_dropdown = None;
+                }
+                app.paint_now();
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                let cursor_id = match app.hover.as_ref() {
+                    Some(HitId::ApiKeyInput | HitId::BaseUrlInput | HitId::ModelInput | HitId::SystemPromptInput) => IDC_IBEAM,
+                    Some(HitId::ModeToggle | HitId::Stop | HitId::Retry | HitId::CopyAll | HitId::Clear | HitId::SettingsToggle | HitId::ActionFull | HitId::ActionSnip | HitId::OpenSettings | HitId::DismissError | HitId::CopyCode(_) | HitId::Link(_) | HitId::JumpBottom | HitId::ProviderDropdown | HitId::EffortDropdown | HitId::ModelsDropdownBtn | HitId::DropdownOption(_, _) | HitId::ToggleKeyMask | HitId::SyncModels | HitId::HotkeysToggle | HitId::ResetHotkeys | HitId::CancelSettings | HitId::SaveSettings) => IDC_HAND,
+                    _ => IDC_ARROW,
+                };
+                let _ = SetCursor(LoadCursorW(None, cursor_id).ok());
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONDOWN => {
+            let dx = app.px_to_dip(loword_i32(lparam));
+            let dy = app.px_to_dip(hiword_i32(lparam));
+            app.handle_left_down(dx, dy);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let dx = app.px_to_dip(loword_i32(lparam));
+            let dy = app.px_to_dip(hiword_i32(lparam));
+            app.handle_mouse_move(dx, dy);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if app.scroll.thumb_dragging.take().is_some()
+                || app.dragging_field.take().is_some()
+                || app.dragging_slider
+            {
+                app.dragging_slider = false;
+                let _ = ReleaseCapture();
+            }
+            LRESULT(0)
+        }
+        WM_CAPTURECHANGED => {
+            app.scroll.thumb_dragging = None;
+            app.dragging_field = None;
+            app.dragging_slider = false;
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) as u16 as i16) as f32;
+            app.scroll.scroll_by(-delta * 0.5);
+            app.paint_now();
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            app.handle_key_down(wparam.0 as u32);
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            app.handle_char(wparam.0 as u16);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(Some(hwnd), TIMER_ANIM);
+            let _ = KillTimer(Some(hwnd), TIMER_CARET);
+            let _ = KillTimer(Some(hwnd), TIMER_FEEDBACK);
+            hotkeys::unregister_all(hwnd);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn run() {
+    let initial_settings = settings::load_settings_disk();
+    let initial_hotkeys = initial_settings.hotkeys.clone();
+    let initial_has_key = settings::get_api_key_for_provider(&initial_settings.provider)
+        .map(|k| !k.trim().is_empty())
+        .unwrap_or(false);
+
+    // Single lightweight current_thread tokio runtime solely for reqwest streaming.
+    let (tx_handle, rx_handle) = std::sync::mpsc::channel();
+    let (tx_stop, rx_stop) = std::sync::mpsc::channel::<()>();
+    let rt_thread = std::thread::Builder::new()
+        .name("mark-rt".into())
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime init failed");
+            let _ = tx_handle.send(rt.handle().clone());
+            rt.block_on(async move {
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = rx_stop.recv();
+                })
+                .await;
+            });
+        })
+        .expect("failed to spawn runtime thread");
+    let rt_handle = rx_handle.recv().expect("failed to receive tokio handle");
+
+    let core = AppCore::new(rt_handle, initial_settings, initial_has_key);
+
+    unsafe {
+        let hinstance: HINSTANCE = GetModuleHandleW(PCWSTR::null())
+            .expect("GetModuleHandleW failed")
+            .into();
+        let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let wc = WNDCLASSEXW {
+            cbSize: mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(wnd_proc),
+            hInstance: hinstance,
+            hCursor: cursor,
+            lpszClassName: WINDOW_CLASS,
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+
+        let mut work = RECT::default();
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work as *mut _ as *mut std::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        let init_w = DEFAULT_W_DIP as i32;
+        let init_h = DEFAULT_H_DIP as i32;
+        let init_x = work.left + ((work.right - work.left - init_w) / 2).max(0);
+        let init_y = work.top + ((work.bottom - work.top - init_h) / 2).max(0);
+
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            WINDOW_CLASS,
+            w!("Mark"),
+            WS_POPUP,
+            init_x,
+            init_y,
+            init_w,
+            init_h,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+        .expect("CreateWindowExW failed");
+
+        let dpi = {
+            let d = GetDpiForWindow(hwnd);
+            if d > 0 { d as f32 } else { 96.0 }
+        };
+        let scale = dpi / 96.0;
+        let sw = (DEFAULT_W_DIP * scale).round() as i32;
+        let sh = (DEFAULT_H_DIP * scale).round() as i32;
+        let sx = work.left + ((work.right - work.left - sw) / 2).max(0);
+        let sy = work.top + ((work.bottom - work.top - sh) / 2).max(0);
+        let _ = SetWindowPos(hwnd, None, sx, sy, sw, sh, SWP_NOZORDER | SWP_NOACTIVATE);
+
+        core.set_hwnd(hwnd);
+
+        let renderer = Renderer::new().expect("Direct2D/DirectWrite init failed");
+        let mut tray = TrayIcon::new(hwnd, hinstance);
+        let _ = tray.show();
+
+        let (active_hk, startup_err) = hotkeys::register_shortcuts_startup(hwnd, &initial_hotkeys);
+        if let Ok(mut g) = core.active_hotkeys.lock() {
+            *g = active_hk;
+        }
+        let mut ui = UiState {
+            has_api_key: initial_has_key,
+            error: startup_err,
+            ..Default::default()
+        };
+        let _ = &mut ui;
+
+        let taskbar_created_msg = RegisterWindowMessageW(w!("TaskbarCreated"));
+        let app = Box::new(WindowApp {
+            core: Arc::clone(&core),
+            hwnd,
+            dpi,
+            renderer,
+            tray,
+            taskbar_created_msg,
+            ui,
+            form: None,
+            scroll: ScrollState::default(),
+            hover: None,
+            caret_visible: false,
+            anim_timer_on: false,
+            caret_timer_on: false,
+            feedback_timer_on: false,
+            dragging_field: None,
+            dragging_slider: false,
+            dirty: true,
+        });
+
+        let raw_ptr = Box::into_raw(app);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr as isize);
+
+        // Paint layered surface first, then apply stealth + WDA_EXCLUDEFROMCAPTURE before/after show.
+        (*raw_ptr).paint_now();
+        let _ = stealth::show_window_no_activate(hwnd, false);
+
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        drop(Box::from_raw(raw_ptr));
+    }
+
+    let _ = tx_stop.send(());
+    let _ = rt_thread.join();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_url_validation_allows_only_http_https() {
+        assert_eq!(
+            validate_external_url(" https://example.com/path?a=1 ").unwrap(),
+            "https://example.com/path?a=1"
+        );
+        assert_eq!(
+            validate_external_url("HTTPS://Example.COM/v1").unwrap(),
+            "HTTPS://Example.COM/v1"
+        );
+        assert_eq!(
+            validate_external_url("http://[::1]:8080/v1").unwrap(),
+            "http://[::1]:8080/v1"
+        );
+        for bad in [
+            "javascript:alert(1)",
+            "file:///C:/Windows/System32",
+            "https://example.com/bad space",
+            "https://example.com/\nline",
+            "https://",
+            "https:///only-path",
+            "https://?a=1",
+            "https://#x",
+            "https://:8080",
+            "https://user@",
+            "https://[]",
+            "https://example.com:abc",
+            "https://example.com:99999",
+            "https://\\bad",
+        ] {
+            assert!(validate_external_url(bad).is_err(), "expected {bad} rejected");
+        }
+    }
+
+    #[test]
+    fn validate_sync_base_url_returns_hint_only_when_not_quiet() {
+        assert!(validate_sync_base_url("", false)
+            .unwrap_err()
+            .contains("Enter a Base URL"));
+        assert_eq!(validate_sync_base_url("   ", true).unwrap_err(), "");
+        assert!(validate_sync_base_url("ftp://bad/v1", false)
+            .unwrap_err()
+            .contains("Invalid Base URL"));
+        assert_eq!(
+            validate_sync_base_url(" HTTPS://Example.COM/v1 ", false).unwrap(),
+            "HTTPS://Example.COM/v1"
+        );
+    }
+
+    #[test]
+    fn validate_provider_settings_rejects_blank_custom_fields() {
+        for (p, u) in [("custom", ""), ("custom", "   "), (" CUSTOM ", "")] {
+            assert!(validate_provider_base_url(p, u).is_err());
+        }
+        assert!(validate_provider_base_url("custom", "javascript:alert(1)").is_err());
+        assert!(validate_provider_base_url("hexide", "ftp://bad").is_err());
+        assert!(validate_provider_settings("custom", "https://my.local/v1", "  ").is_err());
+        assert!(validate_provider_settings("custom", "https://my.local/v1", "local-vlm").is_ok());
+        assert!(validate_provider_settings("hexide", "", "").is_ok());
+    }
+
+    #[test]
+    fn clear_capture_ram_zeroizes_and_empties_buffer() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let core = AppCore::new(rt.handle().clone(), settings::Settings::default(), false);
+        *core.last_capture.lock().unwrap() = Some("secret-base64-image".into());
+        *core.last_markdown.lock().unwrap() = "partial answer".into();
+        core.clear_capture_ram();
+        assert!(core.last_capture.lock().unwrap().is_none());
+        assert!(core.last_markdown.lock().unwrap().is_empty());
+    }
+}

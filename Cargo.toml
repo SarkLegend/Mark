@@ -1,6 +1,6 @@
 [package]
 name = "mark"
-version = "0.2.3"
+version = "0.3.0"
 description = "Portable Windows stealth AI overlay"
 authors = ["Mark"]
 edition = "2021"
@@ -10,13 +10,9 @@ name = "mark_lib"
 crate-type = ["rlib"]
 
 [build-dependencies]
-tauri-build = { version = "2", features = [] }
+embed-resource = "3"
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon", "custom-protocol"] }
-tauri-plugin-global-shortcut = "2"
-# Cargo cannot gate [dependencies] on cfg(debug_assertions); src/lib.rs gates registration with #[cfg(debug_assertions)] so release builds compile zero bridge code.
-tauri-plugin-mcp-bridge = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt"] }
@@ -25,18 +21,25 @@ xcap = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 base64 = "0.22"
 keyring = { version = "3", features = ["windows-native"] }
-raw-window-handle = "0.6"
-pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
-syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "html", "regex-fancy"] }
+pulldown-cmark = { version = "0.13", default-features = false }
+syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+windows-numerics = "0.3"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security",
+    "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Threading",
+    "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
 
