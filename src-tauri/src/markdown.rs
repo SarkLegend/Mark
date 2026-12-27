@@ -1,11 +1,11 @@
 use pulldown_cmark::html::push_html;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::OnceLock;
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{Theme, ThemeSet};
-use syntect::html::{styled_line_to_highlighted_html, IncludeBackground};
-use syntect::parsing::SyntaxSet;
+use syntect::highlighting::{HighlightIterator, HighlightState, Highlighter, Theme, ThemeSet};
+use syntect::html::{append_highlighted_html_for_styled_line, IncludeBackground};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
@@ -30,18 +30,32 @@ pub fn warm_up() {
     let _ = theme();
 }
 
+pub fn push_escaped_html(out: &mut String, input: &str) {
+    let bytes = input.as_bytes();
+    let mut last = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        if last < i {
+            out.push_str(&input[last..i]);
+        }
+        out.push_str(esc);
+        last = i + 1;
+    }
+    if last < input.len() {
+        out.push_str(&input[last..]);
+    }
+}
+
 pub fn escape_html(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            _ => out.push(ch),
-        }
-    }
+    push_escaped_html(&mut out, input);
     out
 }
 
@@ -156,9 +170,66 @@ pub fn normalize_latex_delimiters(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-fn highlight_code_block(lang: &str, code: &str, block_idx: usize) -> String {
+pub(crate) fn open_code_fence(md: &str) -> Option<(char, usize)> {
+    let mut open: Option<(char, usize)> = None;
+    for line in md.lines() {
+        let trimmed = line.trim_start_matches(' ');
+        if line.len() - trimmed.len() > 3 {
+            continue;
+        }
+        let Some((ch, len)) = fence_marker(trimmed) else {
+            continue;
+        };
+        let rest = &trimmed[len..];
+        match open {
+            Some((och, olen)) if ch == och && len >= olen && rest.trim().is_empty() => {
+                open = None;
+            }
+            None if ch != '`' || !rest.contains('`') => {
+                open = Some((ch, len));
+            }
+            _ => {}
+        }
+    }
+    open
+}
+
+struct OpenBlockCache {
+    block_idx: usize,
+    token: String,
+    stable_prefix: String,
+    stable_html: String,
+    parse_state: ParseState,
+    highlight_state: HighlightState,
+}
+
+#[derive(Default)]
+pub struct HighlightCache {
+    entries: HashMap<String, HashMap<String, String>>,
+    open: Option<OpenBlockCache>,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    lines_highlighted: usize,
+}
+
+#[cfg(test)]
+impl HighlightCache {
+    pub fn hits(&self) -> usize {
+        self.hits
+    }
+
+    pub fn cached_blocks(&self) -> usize {
+        self.entries.values().map(HashMap::len).sum()
+    }
+
+    pub fn lines_highlighted(&self) -> usize {
+        self.lines_highlighted
+    }
+}
+
+fn resolve_syntax(token: &str) -> &'static SyntaxReference {
     let ss = syntax_set();
-    let token = lang.trim();
     let mapped = match token.to_ascii_lowercase().as_str() {
         "ts" | "tsx" | "jsx" => "js",
         "py" => "py",
@@ -169,24 +240,50 @@ fn highlight_code_block(lang: &str, code: &str, block_idx: usize) -> String {
         _ => token,
     };
 
-    let syntax = ss
-        .find_syntax_by_token(token)
+    ss.find_syntax_by_token(token)
         .or_else(|| ss.find_syntax_by_token(mapped))
-        .unwrap_or_else(|| ss.find_syntax_plain_text());
+        .unwrap_or_else(|| ss.find_syntax_plain_text())
+}
 
-    let mut highlighter = HighlightLines::new(syntax, theme());
-    let mut highlighted = String::with_capacity(code.len() * 2);
-    for line in LinesWithEndings::from(code) {
-        match highlighter.highlight_line(line, ss) {
-            Ok(ranges) => match styled_line_to_highlighted_html(&ranges[..], IncludeBackground::No)
-            {
-                Ok(html) => highlighted.push_str(&html),
-                Err(_) => highlighted.push_str(&escape_html(line)),
-            },
-            Err(_) => highlighted.push_str(&escape_html(line)),
+fn highlight_lines_into(
+    parse_state: &mut ParseState,
+    highlight_state: &mut HighlightState,
+    text: &str,
+    out: &mut String,
+) -> usize {
+    let ss = syntax_set();
+    let highlighter = Highlighter::new(theme());
+    let mut count = 0usize;
+    for line in LinesWithEndings::from(text) {
+        count += 1;
+        match parse_state.parse_line(line, ss) {
+            Ok(ops) => {
+                let ranges: Vec<_> =
+                    HighlightIterator::new(highlight_state, &ops[..], line, &highlighter).collect();
+                let before = out.len();
+                if append_highlighted_html_for_styled_line(&ranges[..], IncludeBackground::No, out)
+                    .is_err()
+                {
+                    out.truncate(before);
+                    push_escaped_html(out, line);
+                }
+            }
+            Err(_) => push_escaped_html(out, line),
         }
     }
+    count
+}
 
+fn highlight_code_inner(token: &str, code: &str) -> String {
+    let highlighter = Highlighter::new(theme());
+    let mut parse_state = ParseState::new(resolve_syntax(token));
+    let mut highlight_state = HighlightState::new(&highlighter, ScopeStack::new());
+    let mut highlighted = String::with_capacity(code.len() * 2);
+    highlight_lines_into(&mut parse_state, &mut highlight_state, code, &mut highlighted);
+    highlighted
+}
+
+fn wrap_code_block(token: &str, block_idx: usize, highlighted: &str) -> String {
     let code_id = format!("code-{block_idx}");
     let clean_lang = escape_html(token);
     let lang_display = if clean_lang.is_empty() {
@@ -211,13 +308,150 @@ fn highlight_code_block(lang: &str, code: &str, block_idx: usize) -> String {
     )
 }
 
+fn highlight_code_block(
+    lang: &str,
+    code: &str,
+    block_idx: usize,
+    cache: Option<&mut HighlightCache>,
+    cacheable: bool,
+) -> String {
+    let token = lang.trim();
+    if let Some(c) = cache {
+        if let Some(cached) = c.entries.get(token).and_then(|m| m.get(code)) {
+            #[cfg(test)]
+            {
+                c.hits += 1;
+            }
+            return wrap_code_block(token, block_idx, cached);
+        }
+        if cacheable {
+            let highlighted = match c.open.take() {
+                Some(mut open)
+                    if open.block_idx == block_idx
+                        && open.token == token
+                        && code.starts_with(&open.stable_prefix) =>
+                {
+                    let delta = &code[open.stable_prefix.len()..];
+                    let _lines = highlight_lines_into(
+                        &mut open.parse_state,
+                        &mut open.highlight_state,
+                        delta,
+                        &mut open.stable_html,
+                    );
+                    #[cfg(test)]
+                    {
+                        c.lines_highlighted += _lines;
+                    }
+                    open.stable_html
+                }
+                _ => {
+                    let highlighter = Highlighter::new(theme());
+                    let mut parse_state = ParseState::new(resolve_syntax(token));
+                    let mut highlight_state = HighlightState::new(&highlighter, ScopeStack::new());
+                    let mut buf = String::with_capacity(code.len() * 2);
+                    let _lines =
+                        highlight_lines_into(&mut parse_state, &mut highlight_state, code, &mut buf);
+                    #[cfg(test)]
+                    {
+                        c.lines_highlighted += _lines;
+                    }
+                    buf
+                }
+            };
+            let out = wrap_code_block(token, block_idx, &highlighted);
+            c.entries
+                .entry(token.to_string())
+                .or_default()
+                .insert(code.to_string(), highlighted);
+            return out;
+        }
+
+        // Only cache complete lines ending in '\n' so syntect never retains state for a partial line.
+        let stable_end = code.rfind('\n').map_or(0, |i| i + 1);
+        let (stable, tail) = code.split_at(stable_end);
+
+        let reusable = c.open.as_ref().is_some_and(|open| {
+            open.block_idx == block_idx
+                && open.token == token
+                && stable.starts_with(&open.stable_prefix)
+        });
+        if !reusable {
+            let highlighter = Highlighter::new(theme());
+            let mut parse_state = ParseState::new(resolve_syntax(token));
+            let mut highlight_state = HighlightState::new(&highlighter, ScopeStack::new());
+            let mut stable_html = String::with_capacity(code.len() * 2);
+            let _lines = highlight_lines_into(
+                &mut parse_state,
+                &mut highlight_state,
+                stable,
+                &mut stable_html,
+            );
+            #[cfg(test)]
+            {
+                c.lines_highlighted += _lines;
+            }
+            c.open = Some(OpenBlockCache {
+                block_idx,
+                token: token.to_string(),
+                stable_prefix: stable.to_string(),
+                stable_html,
+                parse_state,
+                highlight_state,
+            });
+        } else if let Some(open) = c.open.as_mut() {
+            if stable.len() > open.stable_prefix.len() {
+                let delta = &stable[open.stable_prefix.len()..];
+                let _lines = highlight_lines_into(
+                    &mut open.parse_state,
+                    &mut open.highlight_state,
+                    delta,
+                    &mut open.stable_html,
+                );
+                #[cfg(test)]
+                {
+                    c.lines_highlighted += _lines;
+                }
+                open.stable_prefix.push_str(delta);
+            }
+        }
+
+        let open = c.open.as_ref().unwrap();
+        if tail.is_empty() {
+            return wrap_code_block(token, block_idx, &open.stable_html);
+        }
+        let mut tail_parse = open.parse_state.clone();
+        let mut tail_highlight = open.highlight_state.clone();
+        let mut full_html = String::with_capacity(open.stable_html.len() + tail.len() * 2);
+        full_html.push_str(&open.stable_html);
+        let _lines = highlight_lines_into(&mut tail_parse, &mut tail_highlight, tail, &mut full_html);
+        #[cfg(test)]
+        {
+            c.lines_highlighted += _lines;
+        }
+        return wrap_code_block(token, block_idx, &full_html);
+    }
+
+    let highlighted = highlight_code_inner(token, code);
+    wrap_code_block(token, block_idx, &highlighted)
+}
+
+#[cfg(test)]
 pub fn render_markdown_to_html(input: &str) -> String {
+    render_markdown_impl(input, None)
+}
+
+pub fn render_markdown_to_html_with_cache(input: &str, cache: &mut HighlightCache) -> String {
+    render_markdown_impl(input, Some(cache))
+}
+
+fn render_markdown_impl(input: &str, mut cache: Option<&mut HighlightCache>) -> String {
     let normalized = normalize_latex_delimiters(input);
     let options = Options::ENABLE_TABLES
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_MATH;
-    let parser = Parser::new_ext(&normalized, options);
+    let has_unclosed_tail = cache.is_some() && open_code_fence(&normalized).is_some();
+    let mut parser = Parser::new_ext(&normalized, options).peekable();
 
     let mut events = Vec::new();
     let mut in_code_block = false;
@@ -226,7 +460,7 @@ pub fn render_markdown_to_html(input: &str) -> String {
     let mut code_buf = String::new();
     let mut code_block_idx: usize = 0;
 
-    for ev in parser {
+    while let Some(ev) = parser.next() {
         if in_code_block {
             match ev {
                 Event::Text(t) => code_buf.push_str(&t),
@@ -235,8 +469,16 @@ pub fn render_markdown_to_html(input: &str) -> String {
                 Event::End(TagEnd::CodeBlock) => {
                     in_code_block = false;
                     code_block_idx += 1;
+                    let cacheable = !(parser.peek().is_none() && has_unclosed_tail);
                     events.push(Event::Html(
-                        highlight_code_block(&code_lang, &code_buf, code_block_idx).into(),
+                        highlight_code_block(
+                            &code_lang,
+                            &code_buf,
+                            code_block_idx,
+                            cache.as_deref_mut(),
+                            cacheable,
+                        )
+                        .into(),
                     ));
                     code_lang.clear();
                     code_buf.clear();
@@ -308,7 +550,14 @@ pub fn render_markdown_to_html(input: &str) -> String {
     if in_code_block {
         code_block_idx += 1;
         events.push(Event::Html(
-            highlight_code_block(&code_lang, &code_buf, code_block_idx).into(),
+            highlight_code_block(
+                &code_lang,
+                &code_buf,
+                code_block_idx,
+                cache,
+                false,
+            )
+            .into(),
         ));
     }
 
@@ -379,5 +628,97 @@ mod tests {
             normalize_latex_delimiters("plain **markdown** $x$"),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn highlight_cache_reuses_closed_blocks_with_byte_identical_output() {
+        let mut cache = HighlightCache::default();
+        let tick1 = "```rust\nlet a = 1;\n```\n\n```py\nx = 1";
+        let tick2 = "```rust\nlet a = 1;\n```\n\n```py\nx = 1\ny = 2";
+        let tick3 = "```rust\nlet a = 1;\n```\n\n```py\nx = 1\ny = 2\n```\n\n```rust\nlet a = 1;\n```";
+        let tick4 = "```rust\nlet a = 1;\n```\n\n```py\nx = 1\ny = 2\n```\n\n```rust\nlet a = 1;\n```\n\nDone.";
+
+        let r1 = render_markdown_to_html_with_cache(tick1, &mut cache);
+        assert_eq!(r1, render_markdown_to_html(tick1));
+        assert_eq!(cache.hits(), 0);
+        assert_eq!(cache.cached_blocks(), 1);
+
+        let r2 = render_markdown_to_html_with_cache(tick2, &mut cache);
+        assert_eq!(r2, render_markdown_to_html(tick2));
+        assert_eq!(cache.hits(), 1);
+        assert_eq!(cache.cached_blocks(), 1);
+
+        let r3 = render_markdown_to_html_with_cache(tick3, &mut cache);
+        assert_eq!(r3, render_markdown_to_html(tick3));
+        assert!(r3.contains(r#"id="code-1""#));
+        assert!(r3.contains(r#"id="code-3""#));
+        assert_eq!(cache.hits(), 3);
+        assert_eq!(cache.cached_blocks(), 2);
+
+        let r4 = render_markdown_to_html_with_cache(tick4, &mut cache);
+        assert_eq!(r4, render_markdown_to_html(tick4));
+        assert_eq!(cache.hits(), 6);
+        assert_eq!(cache.cached_blocks(), 2);
+    }
+
+    #[test]
+    fn highlight_cache_streams_open_block_incrementally_with_byte_identical_output() {
+        let mut lines: Vec<String> = Vec::with_capacity(100);
+        lines.push("pub fn sample(n: usize) -> usize {".into());
+        lines.push("    /* multi-line".into());
+        lines.push("       block comment".into());
+        lines.push("       spanning lines */".into());
+        for i in 0..95 {
+            lines.push(format!("    let v{i} = {iusize}usize + \"str_{i}\".len();", iusize = i));
+        }
+        lines.push("    v0".into());
+
+        let mut cache = HighlightCache::default();
+        let mut uncached_dur = std::time::Duration::ZERO;
+        let mut cached_dur = std::time::Duration::ZERO;
+
+        for end in (2..=lines.len()).step_by(2) {
+            let mut body = lines[..end].join("\n");
+            // Keep half the ticks ending on a partial line without trailing '\n'.
+            if end % 4 == 0 {
+                body.push_str("\n    let part");
+            } else {
+                body.push('\n');
+            }
+            let md = format!("```rust\n{body}");
+
+            let t0 = std::time::Instant::now();
+            let expected = render_markdown_to_html(&md);
+            uncached_dur += t0.elapsed();
+
+            let t1 = std::time::Instant::now();
+            let actual = render_markdown_to_html_with_cache(&md, &mut cache);
+            cached_dur += t1.elapsed();
+
+            assert_eq!(actual, expected, "mismatch on tick end={end}");
+        }
+
+        let closed = format!("```rust\n{}\n```\n", lines.join("\n"));
+        let t0 = std::time::Instant::now();
+        let expected_closed = render_markdown_to_html(&closed);
+        uncached_dur += t0.elapsed();
+
+        let t1 = std::time::Instant::now();
+        let actual_closed = render_markdown_to_html_with_cache(&closed, &mut cache);
+        cached_dur += t1.elapsed();
+
+        assert_eq!(actual_closed, expected_closed);
+        assert!(
+            cache.lines_highlighted() <= 160,
+            "expected linear line highlighting (<=160), got {}",
+            cache.lines_highlighted()
+        );
+        assert_eq!(cache.cached_blocks(), 1);
+        eprintln!(
+            "incremental highlight: lines_highlighted={}, uncached_ms={:.2}, cached_ms={:.2}",
+            cache.lines_highlighted(),
+            uncached_dur.as_secs_f64() * 1000.0,
+            cached_dur.as_secs_f64() * 1000.0
+        );
     }
 }

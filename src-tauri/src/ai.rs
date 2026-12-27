@@ -1,6 +1,5 @@
 use crate::settings::{get_api_key_for_provider, provider_display_name, Settings};
 use crate::{stealth, AppState};
-use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
@@ -9,6 +8,9 @@ use tauri::{AppHandle, Manager};
 
 static MODELS_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 static STREAM_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+const EMPTY_RESPONSE_ERR: &str = "Model returned an empty answer. It may not accept images, or it spent its whole budget on reasoning. Try another model or a lower Reasoning Effort.";
+const RENDER_MIN: Duration = Duration::from_millis(40);
+const RENDER_MAX: Duration = Duration::from_millis(250);
 
 fn build_pooled_client(connect_secs: u64, read_secs: u64) -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
@@ -29,7 +31,7 @@ fn models_http_client() -> Result<&'static reqwest::Client, String> {
 
 fn stream_http_client() -> Result<&'static reqwest::Client, String> {
     STREAM_CLIENT
-        .get_or_init(|| build_pooled_client(15, 60))
+        .get_or_init(|| build_pooled_client(15, 180))
         .as_ref()
         .map_err(Clone::clone)
 }
@@ -37,6 +39,7 @@ fn stream_http_client() -> Result<&'static reqwest::Client, String> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum SseEvent {
     Chunk(String),
+    Reasoning(usize),
     Done,
     Error(String),
 }
@@ -79,6 +82,10 @@ impl SseByteParser {
     }
 }
 
+fn delta_str<'a>(d: &'a Value, k: &str) -> Option<&'a str> {
+    d.get(k).and_then(|v| v.as_str()).filter(|s| !s.is_empty())
+}
+
 fn parse_sse_line(raw: &[u8]) -> Option<SseEvent> {
     if raw.is_empty() || raw.starts_with(b":") {
         return None;
@@ -101,17 +108,13 @@ fn parse_sse_line(raw: &[u8]) -> Option<SseEvent> {
             .unwrap_or_else(|| err.to_string());
         return Some(SseEvent::Error(err_msg));
     }
-    let delta = val
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c0| c0.get("delta"))
-        .and_then(|d| d.get("content"))
-        .and_then(|t| t.as_str())?;
-    if delta.is_empty() {
-        None
-    } else {
-        Some(SseEvent::Chunk(delta.to_string()))
+    let delta = val.get("choices")?.get(0)?.get("delta")?;
+    if let Some(content) = delta_str(delta, "content") {
+        return Some(SseEvent::Chunk(content.to_string()));
     }
+    delta_str(delta, "reasoning_content")
+        .or_else(|| delta_str(delta, "reasoning"))
+        .map(|r| SseEvent::Reasoning(r.chars().count()))
 }
 
 pub fn cancel_active_stream(app: &AppHandle, clear_ui: bool) {
@@ -129,6 +132,9 @@ pub fn cancel_active_stream(app: &AppHandle, clear_ui: bool) {
 
 pub fn start_stateless_stream(app: AppHandle, base64_jpeg: String) {
     let state = app.state::<AppState>();
+    if let Ok(mut g) = state.last_capture.lock() {
+        *g = Some(base64_jpeg.clone());
+    }
     let my_gen = state.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if let Ok(mut guard) = state.active_stream.lock() {
         if let Some(prev) = guard.take() {
@@ -160,12 +166,17 @@ pub fn start_stateless_stream(app: AppHandle, base64_jpeg: String) {
     let api_key = match get_api_key_for_provider(&settings.provider) {
         Ok(k) if !k.trim().is_empty() => k,
         Ok(_) => {
+            let toggle_mode = state
+                .active_hotkeys
+                .lock()
+                .map(|h| h.toggle_mode.clone())
+                .unwrap_or_else(|_| settings.hotkeys.toggle_mode.clone());
             crate::set_ui_error(
                 &app,
                 format!(
                     "API key missing for {}. Press {} and open Settings to save your API key.",
                     provider_display_name(&settings.provider),
-                    settings.hotkeys.toggle_mode
+                    toggle_mode
                 ),
             );
             return;
@@ -456,6 +467,32 @@ pub fn format_models_sync_hint(
     }
 }
 
+/// Partial answer stays visible with an inline notice; empty answers stay a hard error.
+fn finish_interrupted(
+    app: &AppHandle,
+    full_md: &str,
+    err: String,
+    hl_cache: &mut crate::markdown::HighlightCache,
+) -> Result<(), String> {
+    if full_md.trim().is_empty() {
+        return Err(err);
+    }
+    let html = crate::markdown::render_markdown_to_html_with_cache(
+        &interrupted_markdown(full_md, &err),
+        hl_cache,
+    );
+    crate::set_stream_markdown(app, full_md, html); // Copy All keeps the clean answer
+    Ok(())
+}
+
+fn interrupted_markdown(full_md: &str, err: &str) -> String {
+    let close = match crate::markdown::open_code_fence(full_md) {
+        Some((ch, len)) => format!("\n{}", ch.to_string().repeat(len)),
+        None => String::new(),
+    };
+    format!("{full_md}{close}\n\n---\n\n> **Stream interrupted:** {err}")
+}
+
 async fn stream_request(
     app: &AppHandle,
     my_gen: u64,
@@ -468,7 +505,7 @@ async fn stream_request(
     let url = format!("{}/chat/completions", settings.base_url.trim_end_matches('/'));
     let payload = build_chat_payload(settings, &base64_jpeg);
 
-    let resp = client
+    let mut resp = client
         .post(&url)
         .bearer_auth(api_key)
         .json(&payload)
@@ -498,18 +535,34 @@ async fn stream_request(
     }
 
     let mut parser = SseByteParser::default();
-    let mut stream = resp.bytes_stream();
+    let mut hl_cache = crate::markdown::HighlightCache::default();
     let state = app.state::<AppState>();
     let mut full_md = String::new();
     let mut last_render: Option<Instant> = None;
+    let mut render_every = RENDER_MIN;
     let mut last_rendered_len: usize = 0;
+    let mut reasoning_chars = 0usize;
+    let mut last_reasoning_emit: Option<Instant> = None;
 
-    while let Some(chunk_res) = stream.next().await {
+    loop {
+        let chunk_res = resp.chunk().await;
         if state.stream_gen.load(Ordering::SeqCst) != my_gen {
             return Ok(());
         }
-        let bytes = chunk_res.map_err(|e| format!("stream read failed: {e}"))?;
+        let bytes = match chunk_res {
+            Ok(Some(b)) => b,
+            Ok(None) => break,
+            Err(e) => {
+                return finish_interrupted(
+                    app,
+                    &full_md,
+                    format!("stream read failed: {e}"),
+                    &mut hl_cache,
+                );
+            }
+        };
         let mut got_chunk = false;
+        let mut got_reasoning = false;
         for ev in parser.push(&bytes) {
             if state.stream_gen.load(Ordering::SeqCst) != my_gen {
                 return Ok(());
@@ -519,24 +572,44 @@ async fn stream_request(
                     full_md.push_str(&text);
                     got_chunk = true;
                 }
+                SseEvent::Reasoning(n) => {
+                    reasoning_chars += n;
+                    got_reasoning = true;
+                }
                 SseEvent::Done => {
+                    if full_md.trim().is_empty() {
+                        return Err(EMPTY_RESPONSE_ERR.into());
+                    }
                     if !full_md.is_empty()
                         && full_md.len() != last_rendered_len
                         && state.stream_gen.load(Ordering::SeqCst) == my_gen
                     {
-                        let html = crate::markdown::render_markdown_to_html(&full_md);
+                        let html =
+                            crate::markdown::render_markdown_to_html_with_cache(&full_md, &mut hl_cache);
                         crate::set_stream_markdown(app, &full_md, html);
                     }
                     return Ok(());
                 }
-                SseEvent::Error(msg) => return Err(msg),
+                SseEvent::Error(msg) => return finish_interrupted(app, &full_md, msg, &mut hl_cache),
             }
         }
-        if got_chunk
-            && last_render.is_none_or(|t| t.elapsed() >= Duration::from_millis(40))
+        if got_reasoning
+            && full_md.is_empty()
+            && last_reasoning_emit.is_none_or(|t| t.elapsed() >= RENDER_MAX)
             && state.stream_gen.load(Ordering::SeqCst) == my_gen
         {
-            let html = crate::markdown::render_markdown_to_html(&full_md);
+            crate::set_stream_reasoning(app, reasoning_chars);
+            last_reasoning_emit = Some(Instant::now());
+        }
+        if got_chunk
+            && last_render.is_none_or(|t| t.elapsed() >= render_every)
+            && state.stream_gen.load(Ordering::SeqCst) == my_gen
+        {
+            // back off so full re-render stays <= ~25% of wall time
+            let started = Instant::now();
+            let html =
+                crate::markdown::render_markdown_to_html_with_cache(&full_md, &mut hl_cache);
+            render_every = (started.elapsed() * 4).clamp(RENDER_MIN, RENDER_MAX);
             crate::set_stream_markdown(app, &full_md, html);
             last_rendered_len = full_md.len();
             last_render = Some(Instant::now());
@@ -551,16 +624,21 @@ async fn stream_request(
             SseEvent::Chunk(text) => {
                 full_md.push_str(&text);
             }
+            SseEvent::Reasoning(_) => {}
             SseEvent::Done => break,
-            SseEvent::Error(msg) => return Err(msg),
+            SseEvent::Error(msg) => return finish_interrupted(app, &full_md, msg, &mut hl_cache),
         }
+    }
+
+    if full_md.trim().is_empty() {
+        return Err(EMPTY_RESPONSE_ERR.into());
     }
 
     if !full_md.is_empty()
         && full_md.len() != last_rendered_len
         && state.stream_gen.load(Ordering::SeqCst) == my_gen
     {
-        let html = crate::markdown::render_markdown_to_html(&full_md);
+        let html = crate::markdown::render_markdown_to_html_with_cache(&full_md, &mut hl_cache);
         crate::set_stream_markdown(app, &full_md, html);
     }
 
@@ -731,5 +809,65 @@ mod tests {
         );
         let tail = parser.finish();
         assert_eq!(tail, vec![SseEvent::Chunk("C".into())]);
+    }
+
+    #[test]
+    fn interrupted_markdown_closes_open_fence_and_appends_notice() {
+        let fenced = interrupted_markdown("a\n```rust\nlet x", "boom");
+        assert!(fenced.ends_with("\n```\n\n---\n\n> **Stream interrupted:** boom"));
+
+        let plain = interrupted_markdown("plain", "boom");
+        assert_eq!(plain, "plain\n\n---\n\n> **Stream interrupted:** boom");
+    }
+
+    #[test]
+    fn interrupted_markdown_tracks_tilde_and_mismatched_fences() {
+        let notice = "\n\n---\n\n> **Stream interrupted:** boom";
+
+        let unclosed_tilde = interrupted_markdown("a\n~~~py\nx = 1", "boom");
+        assert!(unclosed_tilde.ends_with(&format!("\n~~~{notice}")));
+
+        let unclosed_four = interrupted_markdown("~~~~md\n~~~\ntext", "boom");
+        assert!(unclosed_four.ends_with(&format!("\n~~~~{notice}")));
+
+        let matched = "~~~py\nx = 1\n~~~";
+        assert_eq!(interrupted_markdown(matched, "boom"), format!("{matched}{notice}"));
+
+        let matched_longer = "~~~py\nx = 1\n~~~~";
+        assert_eq!(
+            interrupted_markdown(matched_longer, "boom"),
+            format!("{matched_longer}{notice}")
+        );
+
+        let nested_open = "~~~md\n```rust\nlet x = 1;";
+        assert!(interrupted_markdown(nested_open, "boom").ends_with(&format!("\n~~~{notice}")));
+
+        let nested_closed = "~~~md\n```\ncode\n~~~";
+        assert_eq!(
+            interrupted_markdown(nested_closed, "boom"),
+            format!("{nested_closed}{notice}")
+        );
+    }
+
+    #[test]
+    fn sse_parser_surfaces_reasoning_deltas() {
+        assert_eq!(
+            parse_sse_line(br#"data: {"choices":[{"delta":{"reasoning_content":"h\u00e9llo"}}]}"#),
+            Some(SseEvent::Reasoning(5))
+        );
+        assert_eq!(
+            parse_sse_line(br#"data: {"choices":[{"delta":{"content":null,"reasoning":"ab"}}]}"#),
+            Some(SseEvent::Reasoning(2))
+        );
+        assert_eq!(
+            parse_sse_line(
+                br#"data: {"choices":[{"delta":{"content":"x","reasoning_content":"ignored"}}]}"#
+            ),
+            Some(SseEvent::Chunk("x".into()))
+        );
+        assert_eq!(
+            parse_sse_line(br#"data: {"choices":[{"delta":{"content":""}}]}"#),
+            None
+        );
     }
 }

@@ -11,8 +11,21 @@ pub struct UiState {
     pub show_settings: bool,
     pub streaming: bool,
     pub has_output: bool,
+    pub has_capture: bool,
+    pub reasoning_chars: usize,
     pub error: Option<String>,
     pub last_markdown: String,
+}
+
+impl UiState {
+    pub fn clear(&mut self) {
+        self.streaming = false;
+        self.has_output = false;
+        self.has_capture = false;
+        self.reasoning_chars = 0;
+        self.error = None;
+        self.last_markdown.clear();
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -26,6 +39,9 @@ pub struct UiSnapshot {
     pub show_copy_all: bool,
     pub show_clear: bool,
     pub show_stop: bool,
+    pub show_retry: bool,
+    pub show_error_retry: bool,
+    pub loading_status: Option<String>,
     pub model_chip: String,
     pub key_warning: Option<String>,
     pub mode_hint_html: String,
@@ -101,6 +117,18 @@ pub struct SaveSettingsOutcome {
     pub open_hotkeys: bool,
 }
 
+fn format_thousands(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 pub fn format_opacity_pct(opacity: f64) -> String {
     format!("{}%", (settings::clamp_opacity(opacity) * 100.0).round() as i64)
 }
@@ -165,6 +193,8 @@ pub fn build_snapshot(
         )
     });
 
+    let can_retry = !ui.streaming && ui.has_capture;
+
     UiSnapshot {
         mode,
         mode_label,
@@ -174,6 +204,10 @@ pub fn build_snapshot(
         show_copy_all: !ui.show_settings && ui.has_output,
         show_clear: !ui.show_settings && !ui.streaming && (ui.has_output || ui.error.is_some()),
         show_stop: ui.streaming,
+        show_retry: can_retry && view == "output",
+        show_error_retry: can_retry && view == "error",
+        loading_status: (ui.streaming && !ui.has_output && ui.reasoning_chars > 0)
+            .then(|| format!("Thinking… {} chars", format_thousands(ui.reasoning_chars))),
         model_chip: format_model_chip(&settings.model, &settings.reasoning_effort),
         key_warning,
         mode_hint_html: render_mode_hint_html(interactive, &settings.hotkeys.toggle_mode),
@@ -235,7 +269,7 @@ fn render_hotkey_fields_html() -> String {
         out.push_str(r#"" name=""#);
         out.push_str(spec.key);
         out.push_str(
-            r#"" type="text" spellcheck="false" autocapitalize="none" autocorrect="off" /></div>"#,
+            r#"" type="text" placeholder="Press a shortcut" spellcheck="false" autocapitalize="none" autocorrect="off" /></div>"#,
         );
     }
     out
@@ -278,6 +312,12 @@ pub fn render_shell_html(initial: &Settings) -> String {
     </span>
     <button id="stop-btn" type="button" aria-label="Stop stream" class="icon-btn icon-btn-stop" hidden>
       <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"></rect></svg>
+    </button>
+    <button id="retry-btn" type="button" aria-label="Retry last capture" class="icon-btn" hidden>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <polyline points="1 4 1 10 7 10"></polyline>
+        <path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path>
+      </svg>
     </button>
     <button id="copy-all-btn" type="button" aria-label="Copy answer as Markdown" class="icon-btn" hidden>
       <svg id="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -381,7 +421,7 @@ pub fn render_shell_html(initial: &Settings) -> String {
         </summary>
         <div class="disclosure-body">
           <div class="label-row disclosure-meta-row">
-            <span class="field-hint">Format: Ctrl+Alt+Key</span>
+            <span class="field-hint">Focus a field and press keys · Backspace clears</span>
             <button id="reset-hotkeys-btn" type="button" class="link-btn">Reset defaults</button>
           </div>
           <div id="hotkeys-grid" class="hotkeys-grid">{hotkey_fields}</div>
@@ -404,6 +444,7 @@ pub fn render_shell_html(initial: &Settings) -> String {
       </div>
       <p id="error-text" class="error-text"></p>
       <div class="error-actions">
+        <button id="error-retry-btn" type="button" class="btn-secondary btn-sm" hidden>Retry</button>
         <button id="error-settings-btn" type="button" class="btn-secondary btn-sm">Open Settings</button>
         <button id="error-dismiss-btn" type="button" class="btn-ghost btn-sm">Dismiss</button>
       </div>
@@ -411,6 +452,7 @@ pub fn render_shell_html(initial: &Settings) -> String {
     <div id="loading-state" class="loading-state" hidden>
       <progress class="loading-spinner" aria-label="Analyzing screenshot"></progress>
       <span class="loading-title">Analyzing screenshot…</span>
+      <span id="loading-status" class="loading-sub tabular-nums" hidden></span>
       <span id="loading-model" class="loading-sub" hidden></span>
     </div>
     <article id="output" class="markdown-body" aria-label="AI response" hidden></article>
@@ -504,28 +546,49 @@ mod tests {
         assert!(empty.mode_hint_html.contains("<kbd>Ctrl+Alt+I</kbd>"));
 
         ui.streaming = true;
+        ui.has_capture = true;
         let loading = build_snapshot(&ui, &s, true, true);
         assert_eq!(loading.view, "loading");
         assert_eq!(loading.mode, "interactive");
         assert!(loading.show_stop);
         assert!(!loading.show_clear);
+        assert!(!loading.show_retry);
+        assert!(!loading.show_error_retry);
+        assert!(loading.loading_status.is_none());
         assert!(loading.key_warning.is_none());
         assert!(loading.mode_hint_html.starts_with("Interactive mode active"));
+
+        ui.reasoning_chars = 12;
+        let thinking = build_snapshot(&ui, &s, true, true);
+        assert_eq!(thinking.loading_status.as_deref(), Some("Thinking… 12 chars"));
+
+        ui.reasoning_chars = 1240;
+        let thinking_k = build_snapshot(&ui, &s, true, true);
+        assert_eq!(
+            thinking_k.loading_status.as_deref(),
+            Some("Thinking… 1,240 chars")
+        );
 
         ui.has_output = true;
         let out = build_snapshot(&ui, &s, true, true);
         assert_eq!(out.view, "output");
+        assert!(out.loading_status.is_none());
         assert!(out.show_copy_all);
         assert!(!out.show_clear);
+        assert!(!out.show_retry);
 
         ui.streaming = false;
         let done = build_snapshot(&ui, &s, true, true);
         assert!(done.show_clear);
+        assert!(done.show_retry);
+        assert!(!done.show_error_retry);
 
         ui.error = Some("boom".into());
         let err = build_snapshot(&ui, &s, true, true);
         assert_eq!(err.view, "error");
         assert!(err.show_clear);
+        assert!(!err.show_retry);
+        assert!(err.show_error_retry);
 
         ui.show_settings = true;
         let cfg = build_snapshot(&ui, &s, true, true);
@@ -550,6 +613,9 @@ mod tests {
         assert!(html.contains("&lt;script&gt;&quot;x&quot;&lt;/script&gt;"));
         assert!(html.contains(r#"id="settings-panel""#));
         assert!(html.contains(r#"class="app-footer""#));
+        assert!(html.contains(r#"id="retry-btn""#));
+        assert!(html.contains(r#"id="error-retry-btn""#));
+        assert!(html.contains(r#"id="loading-status""#));
     }
 
     #[test]
@@ -600,5 +666,40 @@ mod tests {
         assert!(conf.contains("style-src 'self' 'unsafe-inline'"));
         assert!(conf.contains("style-src-attr 'unsafe-inline'"));
         assert!(conf.contains("script-src 'self'"));
+    }
+
+    #[test]
+    fn clear_wipes_capture_and_blocks_later_error_retry() {
+        let s = Settings::default();
+        let mut ui = UiState {
+            streaming: true,
+            has_output: true,
+            has_capture: true,
+            reasoning_chars: 42,
+            error: Some("prev".into()),
+            last_markdown: "answer".into(),
+            ..Default::default()
+        };
+
+        // Stop (without clear) keeps capture intact so Retry remains available.
+        ui.streaming = false;
+        ui.error = None;
+        let stopped = build_snapshot(&ui, &s, true, true);
+        assert!(ui.has_capture);
+        assert!(stopped.show_retry);
+
+        // Explicit Clear wipes capture state and blocks Retry on a subsequent error.
+        ui.clear();
+        assert!(!ui.streaming);
+        assert!(!ui.has_output);
+        assert!(!ui.has_capture);
+        assert_eq!(ui.reasoning_chars, 0);
+        assert!(ui.error.is_none());
+        assert!(ui.last_markdown.is_empty());
+
+        ui.error = Some("later error".into());
+        let err_snap = build_snapshot(&ui, &s, true, true);
+        assert!(!err_snap.show_retry);
+        assert!(!err_snap.show_error_retry);
     }
 }

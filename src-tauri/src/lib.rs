@@ -7,6 +7,8 @@ mod stealth;
 mod ui;
 mod ui_style;
 
+pub use stealth::{acquire_single_instance, SingleInstanceGuard};
+
 use settings::{HotkeyConfig, Settings};
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -15,31 +17,37 @@ use std::sync::Mutex;
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager};
-use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut, ShortcutState};
 use tokio::task::AbortHandle;
 
 const TRAY_ID: &str = "mark-tray";
 
 pub struct AppState {
     pub settings: Mutex<Settings>,
+    pub active_hotkeys: Mutex<HotkeyConfig>,
     pub interactive: AtomicBool,
     pub active_stream: Mutex<Option<AbortHandle>>,
     pub stream_gen: AtomicU64,
     pub snip_escape_registered: AtomicBool,
+    pub shortcuts_suspended: AtomicBool,
     pub tray_visible: AtomicBool,
     pub discovered_efforts: Mutex<HashMap<String, Vec<String>>>,
     pub sync_gen: AtomicU64,
     pub ui: Mutex<ui::UiState>,
     pub has_api_key: AtomicBool,
+    pub last_capture: Mutex<Option<String>>,
 }
 
 pub(crate) fn current_ui_snapshot(app: &AppHandle) -> ui::UiSnapshot {
     let state = app.state::<AppState>();
-    let settings = state
+    let mut settings = state
         .settings
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
+    if let Ok(active) = state.active_hotkeys.lock() {
+        settings.hotkeys = active.clone();
+    }
     let interactive = state.interactive.load(Ordering::SeqCst);
     let has_api_key = state.has_api_key.load(Ordering::SeqCst);
     let ui_guard = state.ui.lock();
@@ -68,10 +76,20 @@ pub(crate) fn set_stream_started(app: &AppHandle) {
         u.show_settings = false;
         u.streaming = true;
         u.has_output = false;
+        u.has_capture = true;
+        u.reasoning_chars = 0;
         u.error = None;
         u.last_markdown.clear();
     }
     let _ = app.emit("ai-start", ());
+    emit_ui_state(app);
+}
+
+pub(crate) fn set_stream_reasoning(app: &AppHandle, chars: usize) {
+    let state = app.state::<AppState>();
+    if let Ok(mut u) = state.ui.lock() {
+        u.reasoning_chars = chars;
+    }
     emit_ui_state(app);
 }
 
@@ -101,14 +119,22 @@ pub(crate) fn set_stream_finished(app: &AppHandle) {
     emit_ui_state(app);
 }
 
+fn clear_capture_and_ui(last_capture: &Mutex<Option<String>>, ui: &Mutex<ui::UiState>) {
+    if let Ok(mut cap) = last_capture.lock() {
+        if let Some(buf) = cap.take() {
+            let mut bytes = buf.into_bytes();
+            bytes.fill(0);
+            std::hint::black_box(&bytes);
+        }
+    }
+    if let Ok(mut u) = ui.lock() {
+        u.clear();
+    }
+}
+
 pub(crate) fn set_stream_cleared(app: &AppHandle) {
     let state = app.state::<AppState>();
-    if let Ok(mut u) = state.ui.lock() {
-        u.streaming = false;
-        u.has_output = false;
-        u.error = None;
-        u.last_markdown.clear();
-    }
+    clear_capture_and_ui(&state.last_capture, &state.ui);
     let _ = app.emit("ai-clear", ());
     emit_ui_state(app);
 }
@@ -127,10 +153,46 @@ pub fn normalize_shortcut(raw: &str) -> String {
         .join("+")
 }
 
+fn is_function_key(key: Code) -> bool {
+    matches!(
+        key,
+        Code::F1
+            | Code::F2
+            | Code::F3
+            | Code::F4
+            | Code::F5
+            | Code::F6
+            | Code::F7
+            | Code::F8
+            | Code::F9
+            | Code::F10
+            | Code::F11
+            | Code::F12
+            | Code::F13
+            | Code::F14
+            | Code::F15
+            | Code::F16
+            | Code::F17
+            | Code::F18
+            | Code::F19
+            | Code::F20
+            | Code::F21
+            | Code::F22
+            | Code::F23
+            | Code::F24
+    )
+}
+
 fn parse_shortcut(raw: &str, label: &str) -> Result<Shortcut, String> {
     let normalized = normalize_shortcut(raw);
-    Shortcut::from_str(&normalized)
-        .map_err(|e| format!("invalid shortcut for {label} ('{raw}'): {e}"))
+    let shortcut = Shortcut::from_str(&normalized)
+        .map_err(|e| format!("invalid shortcut for {label} ('{raw}'): {e}"))?;
+    if shortcut.mods.is_empty() && !is_function_key(shortcut.key) {
+        return Err(format!(
+            "shortcut for {label} ('{raw}') requires a modifier (Ctrl, Alt, Shift, or Super) unless it is F1–F24"
+        ));
+    }
+    Ok(shortcut)
 }
 
 pub(crate) fn register_snip_escape(app: &AppHandle) {
@@ -171,6 +233,7 @@ fn toggle_main_visibility(app: &AppHandle) {
         return;
     };
     if main_win.is_visible().unwrap_or(false) {
+        let _ = set_shortcuts_suspended(app, false);
         let _ = stealth::hide_window(&main_win);
     } else {
         let interactive = state.interactive.load(Ordering::SeqCst);
@@ -204,6 +267,9 @@ fn toggle_mode_inner(app: &AppHandle) -> Result<String, String> {
         if next {
             let _ = stealth::focus_window(&main_win);
         }
+    }
+    if !next {
+        let _ = set_shortcuts_suspended(app, false);
     }
     state.interactive.store(next, Ordering::SeqCst);
     let label = if next { "interactive" } else { "stealth" }.to_string();
@@ -280,12 +346,118 @@ fn validate_hotkeys(
     Ok(parsed)
 }
 
+fn set_hotkey_field(hotkeys: &mut HotkeyConfig, action: ShortcutAction, value: String) {
+    match action {
+        ShortcutAction::FullCapture => hotkeys.capture_full = value,
+        ShortcutAction::RegionSnip => hotkeys.capture_snip = value,
+        ShortcutAction::ToggleVisibility => hotkeys.toggle_visibility = value,
+        ShortcutAction::ToggleMode => hotkeys.toggle_mode = value,
+        ShortcutAction::ScrollUp => hotkeys.scroll_up = value,
+        ShortcutAction::ScrollDown => hotkeys.scroll_down = value,
+        ShortcutAction::CancelClear => hotkeys.cancel_clear = value,
+        ShortcutAction::ToggleTray => hotkeys.toggle_tray = value,
+    }
+}
+
+fn is_already_registered_err(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("already registered")
+}
+
+fn format_register_error(label: &str, raw: &str, raw_err: &str) -> String {
+    if is_already_registered_err(raw_err) {
+        format!("Shortcut for {label} ({raw}) is already used by another app")
+    } else {
+        format!("Could not register shortcut for {label} ({raw}): {raw_err}")
+    }
+}
+
+fn fallback_candidates(raw: &str) -> Vec<String> {
+    let key = raw.rsplit('+').next().unwrap_or(raw).trim();
+    if key.is_empty() {
+        return Vec::new();
+    }
+    let mut cands = vec![format!("Alt+Shift+{key}"), format!("Ctrl+Alt+Shift+{key}")];
+    match key.to_ascii_lowercase().as_str() {
+        "up" | "arrowup" => {
+            cands.push("Ctrl+Alt+PageUp".into());
+            cands.push("Alt+Shift+PageUp".into());
+        }
+        "down" | "arrowdown" => {
+            cands.push("Ctrl+Alt+PageDown".into());
+            cands.push("Alt+Shift+PageDown".into());
+        }
+        _ => {}
+    }
+    cands
+}
+
+fn resolve_and_register_startup<F>(
+    hotkeys: &HotkeyConfig,
+    mut try_register: F,
+) -> (HotkeyConfig, Option<String>)
+where
+    F: FnMut(ShortcutAction, &'static str, &str, Shortcut) -> Result<(), (bool, String)>,
+{
+    let mut active = hotkeys.clone();
+    let mut errors = Vec::new();
+    let mut reserved = std::collections::HashSet::with_capacity(8);
+    for (action, label, raw) in hotkey_entries(hotkeys) {
+        let _ = action;
+        if let Ok(sc) = parse_shortcut(raw, label) {
+            reserved.insert(sc.id());
+        }
+    }
+
+    let mut seen: HashMap<u32, &'static str> = HashMap::with_capacity(8);
+    for (action, label, raw) in hotkey_entries(hotkeys) {
+        let shortcut = match parse_shortcut(raw, label) {
+            Ok(sc) => sc,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
+        if let Some(prev) = seen.insert(shortcut.id(), label) {
+            errors.push(format!("duplicate shortcut '{raw}' for {label} and {prev}"));
+            continue;
+        }
+        match try_register(action, label, raw, shortcut) {
+            Ok(()) => {}
+            Err((true, first_err)) => {
+                let mut resolved = false;
+                for cand in fallback_candidates(raw) {
+                    let Ok(fb) = parse_shortcut(&cand, label) else {
+                        continue;
+                    };
+                    if reserved.contains(&fb.id()) || seen.contains_key(&fb.id()) {
+                        continue;
+                    }
+                    if try_register(action, label, &cand, fb).is_ok() {
+                        reserved.insert(fb.id());
+                        seen.insert(fb.id(), label);
+                        set_hotkey_field(&mut active, action, cand);
+                        resolved = true;
+                        break;
+                    }
+                }
+                if !resolved {
+                    errors.push(first_err);
+                }
+            }
+            Err((false, err)) => errors.push(err),
+        }
+    }
+
+    (active, (!errors.is_empty()).then(|| errors.join("\n")))
+}
+
 fn register_one_shortcut(
     app: &AppHandle,
     action: ShortcutAction,
     label: &str,
+    raw: &str,
     shortcut: Shortcut,
-) -> Result<(), String> {
+) -> Result<(), (bool, String)> {
     let gs = app.global_shortcut();
     let res = match action {
         ShortcutAction::FullCapture => gs.on_shortcut(shortcut, |app, _, event| {
@@ -330,7 +502,13 @@ fn register_one_shortcut(
             }
         }),
     };
-    res.map_err(|e| format!("register {label} failed: {e}"))
+    res.map_err(|e| {
+        let raw_err = e.to_string();
+        (
+            is_already_registered_err(&raw_err),
+            format_register_error(label, raw, &raw_err),
+        )
+    })
 }
 
 fn register_shortcuts(app: &AppHandle, hotkeys: &HotkeyConfig) -> Result<(), String> {
@@ -344,37 +522,84 @@ fn register_shortcuts(app: &AppHandle, hotkeys: &HotkeyConfig) -> Result<(), Str
         .store(false, Ordering::SeqCst);
 
     for (action, label, shortcut) in parsed {
-        register_one_shortcut(app, action, label, shortcut)?;
+        let raw = hotkey_entries(hotkeys)
+            .into_iter()
+            .find(|(a, _, _)| std::mem::discriminant(a) == std::mem::discriminant(&action))
+            .map(|(_, _, r)| r)
+            .unwrap_or("");
+        register_one_shortcut(app, action, label, raw, shortcut).map_err(|(_, msg)| msg)?;
     }
 
+    let state = app.state::<AppState>();
+    if let Ok(mut active) = state.active_hotkeys.lock() {
+        *active = hotkeys.clone();
+    }
+    state.shortcuts_suspended.store(false, Ordering::SeqCst);
     Ok(())
 }
 
+fn set_shortcuts_suspended(app: &AppHandle, active: bool) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if active {
+        if state.shortcuts_suspended.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        if let Err(e) = app.global_shortcut().unregister_all() {
+            state.shortcuts_suspended.store(false, Ordering::SeqCst);
+            return Err(format!("unregister_all shortcuts failed: {e}"));
+        }
+        state.snip_escape_registered.store(false, Ordering::SeqCst);
+        Ok(())
+    } else {
+        if !state.shortcuts_suspended.swap(false, Ordering::SeqCst) {
+            return Ok(());
+        }
+        let hotkeys = state
+            .active_hotkeys
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_else(|_| {
+                state
+                    .settings
+                    .lock()
+                    .map(|s| s.hotkeys.clone())
+                    .unwrap_or_default()
+            });
+        if let Some(err) = register_shortcuts_startup(app, &hotkeys) {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+#[tauri::command]
+fn ui_hotkey_capture(app: AppHandle, active: bool) -> Result<(), String> {
+    set_shortcuts_suspended(&app, active)
+}
+
 fn register_shortcuts_startup(app: &AppHandle, hotkeys: &HotkeyConfig) -> Option<String> {
-    let mut errors = Vec::new();
+    let mut prefix_err = None;
     let gs = app.global_shortcut();
     if let Err(e) = gs.unregister_all() {
-        errors.push(format!("unregister_all shortcuts failed: {e}"));
+        prefix_err = Some(format!("unregister_all shortcuts failed: {e}"));
     }
-    app.state::<AppState>()
-        .snip_escape_registered
-        .store(false, Ordering::SeqCst);
+    let state = app.state::<AppState>();
+    state.snip_escape_registered.store(false, Ordering::SeqCst);
+    state.shortcuts_suspended.store(false, Ordering::SeqCst);
 
-    let mut seen: HashMap<u32, &'static str> = HashMap::with_capacity(8);
-    for (action, label, raw) in hotkey_entries(hotkeys) {
-        match parse_shortcut(raw, label) {
-            Ok(shortcut) => {
-                if let Some(prev) = seen.insert(shortcut.id(), label) {
-                    errors.push(format!("duplicate shortcut '{raw}' for {label} and {prev}"));
-                } else if let Err(e) = register_one_shortcut(app, action, label, shortcut) {
-                    errors.push(e);
-                }
-            }
-            Err(e) => errors.push(e),
-        }
+    let (active, err) = resolve_and_register_startup(hotkeys, |action, label, raw, sc| {
+        register_one_shortcut(app, action, label, raw, sc)
+    });
+    if let Ok(mut guard) = state.active_hotkeys.lock() {
+        *guard = active;
     }
 
-    (!errors.is_empty()).then(|| errors.join("; "))
+    match (prefix_err, err) {
+        (Some(p), Some(e)) => Some(format!("{p}\n{e}")),
+        (Some(p), None) => Some(p),
+        (None, Some(e)) => Some(e),
+        (None, None) => None,
+    }
 }
 
 async fn run_models_sync(
@@ -503,11 +728,14 @@ fn spawn_quiet_models_sync(
 
 #[tauri::command]
 fn ui_bootstrap(app: AppHandle, state: tauri::State<'_, AppState>) -> ui::UiBootstrapPayload {
-    let settings = state
+    let mut settings = state
         .settings
         .lock()
         .map(|s| s.clone())
         .unwrap_or_default();
+    if let Ok(active) = state.active_hotkeys.lock() {
+        settings.hotkeys = active.clone();
+    }
     ui::UiBootstrapPayload {
         css: ui_style::render_css(),
         shell_html: ui::render_shell_html(&settings),
@@ -558,6 +786,12 @@ fn ui_open_settings(
         (!api_key.trim().is_empty()).then(|| api_key.clone()),
     );
 
+    let active_hotkeys = state
+        .active_hotkeys
+        .lock()
+        .map(|h| h.clone())
+        .unwrap_or_else(|_| settings.hotkeys.clone());
+
     ui::SettingsOpenPayload {
         state: current_ui_snapshot(&app),
         provider: active_provider,
@@ -571,13 +805,14 @@ fn ui_open_settings(
         system_prompt: settings.system_prompt,
         opacity,
         opacity_pct,
-        hotkeys: settings.hotkeys,
+        hotkeys: active_hotkeys,
         hotkey_keys,
     }
 }
 
 #[tauri::command]
 fn ui_close_settings(app: AppHandle, state: tauri::State<'_, AppState>) -> ui::UiSnapshot {
+    let _ = set_shortcuts_suspended(&app, false);
     if let Ok(mut u) = state.ui.lock() {
         u.show_settings = false;
     }
@@ -673,6 +908,17 @@ async fn ui_sync_models(
     run_models_sync(&app, base_url, provider, model, preferred_effort, false, api_key).await
 }
 
+fn validate_provider_base_url(provider: &str, base_url: &str) -> Result<(), String> {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        if settings::normalize_provider(provider) == "custom" {
+            return Err("Base URL is required for Custom provider".into());
+        }
+        return Ok(());
+    }
+    validate_external_url(trimmed).map(|_| ())
+}
+
 #[tauri::command]
 fn ui_save_settings(
     app: AppHandle,
@@ -680,25 +926,8 @@ fn ui_save_settings(
     settings: Settings,
     api_key: Option<String>,
 ) -> ui::SaveSettingsOutcome {
-    if !settings.base_url.trim().is_empty() {
-        if let Err(err) = validate_external_url(&settings.base_url) {
-            return ui::SaveSettingsOutcome {
-                ok: false,
-                state: None,
-                open_hotkeys: ui::is_hotkey_error(&err),
-                error: Some(err),
-            };
-        }
-    }
-
-    let old = state
-        .settings
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default();
-
-    if let Err(err) = register_shortcuts(&app, &settings.hotkeys) {
-        let _ = register_shortcuts(&app, &old.hotkeys);
+    if let Err(err) = validate_provider_base_url(&settings.provider, &settings.base_url) {
+        let _ = set_shortcuts_suspended(&app, false);
         return ui::SaveSettingsOutcome {
             ok: false,
             state: None,
@@ -707,10 +936,48 @@ fn ui_save_settings(
         };
     }
 
+    if let Err(err) = validate_hotkeys(&settings.hotkeys) {
+        let _ = set_shortcuts_suspended(&app, false);
+        return ui::SaveSettingsOutcome {
+            ok: false,
+            state: None,
+            open_hotkeys: ui::is_hotkey_error(&err),
+            error: Some(err),
+        };
+    }
+
+    let old = state
+        .settings
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_default();
+    let old_active = state
+        .active_hotkeys
+        .lock()
+        .map(|h| h.clone())
+        .unwrap_or_else(|_| old.hotkeys.clone());
+    let hotkeys_changed = settings.hotkeys != old_active;
+
+    if hotkeys_changed {
+        if let Err(err) = register_shortcuts(&app, &settings.hotkeys) {
+            let _ = register_shortcuts_startup(&app, &old_active);
+            return ui::SaveSettingsOutcome {
+                ok: false,
+                state: None,
+                open_hotkeys: ui::is_hotkey_error(&err),
+                error: Some(err),
+            };
+        }
+    } else if state.shortcuts_suspended.load(Ordering::SeqCst) {
+        let _ = set_shortcuts_suspended(&app, false);
+    }
+
     let saved = match settings::save_settings_disk(&settings) {
         Ok(saved) => saved,
         Err(err) => {
-            let _ = register_shortcuts(&app, &old.hotkeys);
+            if hotkeys_changed {
+                let _ = register_shortcuts_startup(&app, &old_active);
+            }
             return ui::SaveSettingsOutcome {
                 ok: false,
                 state: None,
@@ -723,7 +990,9 @@ fn ui_save_settings(
     if let Some(ref key) = api_key {
         if let Err(err) = settings::save_api_key_for_provider(&saved.provider, key) {
             let _ = settings::save_settings_disk(&old);
-            let _ = register_shortcuts(&app, &old.hotkeys);
+            if hotkeys_changed {
+                let _ = register_shortcuts_startup(&app, &old_active);
+            }
             return ui::SaveSettingsOutcome {
                 ok: false,
                 state: None,
@@ -784,6 +1053,19 @@ fn trigger_capture_full(app: AppHandle) {
 #[tauri::command]
 fn trigger_capture_snip(app: AppHandle) {
     trigger_region_snip(&app);
+}
+
+#[tauri::command]
+fn retry_last_capture(app: AppHandle) -> Result<(), String> {
+    let b64 = app
+        .state::<AppState>()
+        .last_capture
+        .lock()
+        .map_err(|_| "capture buffer unavailable".to_string())?
+        .clone()
+        .ok_or_else(|| "No previous capture to retry".to_string())?;
+    tauri::async_runtime::spawn_blocking(move || ai::start_stateless_stream(app, b64));
+    Ok(())
 }
 
 #[tauri::command]
@@ -850,15 +1132,18 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .manage(AppState {
             settings: Mutex::new(initial_settings),
+            active_hotkeys: Mutex::new(initial_hotkeys.clone()),
             interactive: AtomicBool::new(false),
             active_stream: Mutex::new(None),
             stream_gen: AtomicU64::new(0),
             snip_escape_registered: AtomicBool::new(false),
+            shortcuts_suspended: AtomicBool::new(false),
             tray_visible: AtomicBool::new(true),
             discovered_efforts: Mutex::new(HashMap::new()),
             sync_gen: AtomicU64::new(0),
             ui: Mutex::new(ui::UiState::default()),
             has_api_key: AtomicBool::new(initial_has_key),
+            last_capture: Mutex::new(None),
         })
         .plugin(tauri_plugin_global_shortcut::Builder::new().build());
 
@@ -866,8 +1151,8 @@ pub fn run() {
     let builder = builder.plugin(tauri_plugin_mcp_bridge::init());
 
     let builder = builder
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::ScaleFactorChanged { .. } = event {
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::ScaleFactorChanged { .. } => {
                 let app = window.app_handle().clone();
                 let label = window.label().to_string();
                 let _ = app.clone().run_on_main_thread(move || {
@@ -880,6 +1165,20 @@ pub fn run() {
                     }
                 });
             }
+            tauri::WindowEvent::Focused(false)
+                if window.label() == "main"
+                    && window
+                        .app_handle()
+                        .state::<AppState>()
+                        .shortcuts_suspended
+                        .load(Ordering::SeqCst) =>
+            {
+                let app = window.app_handle().clone();
+                let _ = app.clone().run_on_main_thread(move || {
+                    let _ = set_shortcuts_suspended(&app, false);
+                });
+            }
+            _ => {}
         })
         .setup(move |app| {
             let handle = app.handle();
@@ -943,6 +1242,7 @@ pub fn run() {
             ui_bootstrap,
             ui_open_settings,
             ui_close_settings,
+            ui_hotkey_capture,
             ui_dismiss_error,
             ui_select_provider,
             ui_resolve_efforts,
@@ -952,6 +1252,7 @@ pub fn run() {
             copy_last_response,
             trigger_capture_full,
             trigger_capture_snip,
+            retry_last_capture,
             default_hotkeys,
             cancel_stream,
             toggle_interactive_mode,
@@ -1013,6 +1314,29 @@ mod tests {
     }
 
     #[test]
+    fn validate_provider_base_url_rejects_blank_custom_and_invalid_urls() {
+        for (provider, url) in [("custom", ""), ("custom", "   "), (" CUSTOM ", "")] {
+            let err = validate_provider_base_url(provider, url).unwrap_err();
+            assert!(!ui::is_hotkey_error(&err));
+        }
+        assert!(validate_provider_base_url("custom", "javascript:alert(1)").is_err());
+        assert!(validate_provider_base_url("hexide", "ftp://bad").is_err());
+
+        for (provider, url) in [
+            ("custom", "https://api.example.com/v1"),
+            ("custom", "http://localhost:11434/v1"),
+            ("hexide", ""),
+            ("eide", "  "),
+            ("coarena", ""),
+        ] {
+            assert!(
+                validate_provider_base_url(provider, url).is_ok(),
+                "expected ok for ({provider}, '{url}')"
+            );
+        }
+    }
+
+    #[test]
     fn validate_hotkeys_rejects_duplicates_and_invalid_syntax() {
         let dup = HotkeyConfig {
             toggle_tray: HotkeyConfig::default().capture_full,
@@ -1029,5 +1353,150 @@ mod tests {
         };
         let err_bad = validate_hotkeys(&bad).err().unwrap();
         assert!(err_bad.contains("Cancel / Clear"));
+    }
+
+    #[test]
+    fn format_register_error_hides_raw_hotkey_debug_and_matches_is_hotkey_error() {
+        let occupied = format_register_error(
+            "Full Capture",
+            "Ctrl+Alt+S",
+            "HotKey already registered: HotKey { mods: Modifiers(ALT | CONTROL), key: KeyS, id: 589861 }",
+        );
+        assert_eq!(
+            occupied,
+            "Shortcut for Full Capture (Ctrl+Alt+S) is already used by another app"
+        );
+        assert!(ui::is_hotkey_error(&occupied));
+        assert!(!occupied.contains("589861"));
+        assert!(!occupied.contains("Modifiers("));
+
+        let other = format_register_error("Scroll Up", "Ctrl+Alt+Up", "OS error 5");
+        assert!(other.contains("Could not register shortcut for Scroll Up (Ctrl+Alt+Up): OS error 5"));
+        assert!(ui::is_hotkey_error(&other));
+    }
+
+    #[test]
+    fn resolve_startup_shortcuts_falls_back_cleanly_and_avoids_reserved() {
+        let cfg = HotkeyConfig::default();
+        let (active, err) = resolve_and_register_startup(&cfg, |_action, label, raw, _sc| {
+            if matches!(raw, "Ctrl+Alt+S" | "Ctrl+Alt+Up" | "Ctrl+Alt+Down") {
+                Err((
+                    true,
+                    format_register_error(label, raw, "HotKey already registered"),
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(err.is_none(), "expected clean fallback, got {err:?}");
+        assert_eq!(active.capture_full, "Alt+Shift+S");
+        assert_eq!(active.scroll_up, "Alt+Shift+Up");
+        assert_eq!(active.scroll_down, "Alt+Shift+Down");
+        assert_eq!(active.capture_snip, "Ctrl+Alt+A");
+
+        // Ensure fallback skips a combo already reserved by another configured Mark shortcut.
+        let cfg_reserved = HotkeyConfig {
+            toggle_tray: "Alt+Shift+S".into(),
+            ..Default::default()
+        };
+        let (active2, err2) =
+            resolve_and_register_startup(&cfg_reserved, |_action, label, raw, _sc| {
+                if raw == "Ctrl+Alt+S" {
+                    Err((
+                        true,
+                        format_register_error(label, raw, "HotKey already registered"),
+                    ))
+                } else {
+                    Ok(())
+                }
+            });
+        assert!(err2.is_none());
+        assert_eq!(active2.capture_full, "Ctrl+Alt+Shift+S");
+        assert_eq!(active2.toggle_tray, "Alt+Shift+S");
+
+        // When every fallback is occupied, surface the clean formatted error.
+        let (active3, err3) = resolve_and_register_startup(&cfg, |_action, label, raw, _sc| {
+            if label == "Full Capture" {
+                Err((
+                    true,
+                    format_register_error(label, raw, "HotKey already registered"),
+                ))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(active3.capture_full, "Ctrl+Alt+S");
+        let msg = err3.unwrap();
+        assert_eq!(
+            msg,
+            "Shortcut for Full Capture (Ctrl+Alt+S) is already used by another app"
+        );
+    }
+
+    #[test]
+    fn clear_capture_and_ui_wipes_ram_while_stop_keeps_capture() {
+        let last_capture = Mutex::new(Some("base64-secret-screenshot".to_string()));
+        let ui = Mutex::new(ui::UiState {
+            streaming: true,
+            has_output: true,
+            has_capture: true,
+            reasoning_chars: 120,
+            error: Some("err".into()),
+            last_markdown: "partial".into(),
+            ..Default::default()
+        });
+
+        // Simulate Stop (clear: false): streaming flips false, capture remains.
+        ui.lock().unwrap().streaming = false;
+        assert!(last_capture.lock().unwrap().is_some());
+        assert!(ui.lock().unwrap().has_capture);
+
+        // Simulate Clear (clear: true): both RAM buffer and UI capture flag are wiped.
+        clear_capture_and_ui(&last_capture, &ui);
+        assert!(last_capture.lock().unwrap().is_none());
+        let u = ui.lock().unwrap();
+        assert!(!u.has_capture);
+        assert!(!u.has_output);
+        assert!(!u.streaming);
+        assert_eq!(u.reasoning_chars, 0);
+        assert!(u.error.is_none());
+        assert!(u.last_markdown.is_empty());
+    }
+
+    #[test]
+    fn validate_hotkeys_rejects_bare_keys_except_function_keys() {
+        for bare in ["A", "Enter", "Space", "Up", "1", "Escape"] {
+            let cfg = HotkeyConfig {
+                capture_full: bare.into(),
+                ..Default::default()
+            };
+            let err = validate_hotkeys(&cfg).err().unwrap_or_else(|| {
+                panic!("expected bare hotkey '{bare}' to be rejected")
+            });
+            assert!(ui::is_hotkey_error(&err));
+            assert!(err.contains("modifier"));
+        }
+
+        for fn_key in ["F1", "F12", "F24"] {
+            let cfg = HotkeyConfig {
+                capture_full: fn_key.into(),
+                ..Default::default()
+            };
+            assert!(
+                validate_hotkeys(&cfg).is_ok(),
+                "expected function key '{fn_key}' to be accepted"
+            );
+        }
+
+        for combo in ["Shift+A", "Ctrl+Space", "Alt+Enter", "Super+1"] {
+            let cfg = HotkeyConfig {
+                capture_full: combo.into(),
+                ..Default::default()
+            };
+            assert!(
+                validate_hotkeys(&cfg).is_ok(),
+                "expected modified combo '{combo}' to be accepted"
+            );
+        }
     }
 }

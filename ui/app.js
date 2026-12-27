@@ -17,6 +17,26 @@
     ],
   };
 
+  const HOTKEY_KEY_NAMES = {
+    ArrowUp: "Up",
+    ArrowDown: "Down",
+    ArrowLeft: "Left",
+    ArrowRight: "Right",
+  };
+
+  function comboFromEvent(e) {
+    const code = e.code || "";
+    if (!code || /^(Control|Alt|Shift|Meta|OS)(Left|Right)?$/.test(code)) return null;
+    const key = HOTKEY_KEY_NAMES[code] || code.replace(/^(Key|Digit)/, "");
+    const mods = [];
+    if (e.ctrlKey) mods.push("Ctrl");
+    if (e.altKey) mods.push("Alt");
+    if (e.shiftKey) mods.push("Shift");
+    if (e.metaKey) mods.push("Super");
+    if (mods.length === 0 && !/^F([1-9]|1\d|2[0-4])$/.test(key)) return null;
+    return [...mods, key].join("+");
+  }
+
   const shell = document.getElementById("app-shell");
   const reducedMotionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
 
@@ -30,9 +50,13 @@
   let htmlRafId = 0;
   let copyAllTimer = 0;
   let announceTimer = 0;
+  let loadingStatusBase = "";
+  let loadingStartedAt = null;
+  let loadingTimer = 0;
   let hotkeyKeys = [];
   let refs = null;
   const copyTimers = new WeakMap();
+  const katexCache = new Map();
   const flaggedFields = new WeakSet();
   const announcedFields = new WeakSet();
 
@@ -124,6 +148,36 @@
     refs.jumpBottomBtn.hidden = currentView !== "output" || pinned;
   }
 
+  function renderLoadingStatus() {
+    if (!refs) return;
+    const elapsed = loadingStartedAt !== null
+      ? `${Math.floor((performance.now() - loadingStartedAt) / 1000)}s`
+      : "";
+    const text = loadingStatusBase && elapsed
+      ? `${loadingStatusBase} · ${elapsed}`
+      : loadingStatusBase || elapsed;
+    refs.loadingStatus.textContent = text;
+    refs.loadingStatus.hidden = !text;
+  }
+
+  function stopLoadingTimer() {
+    if (loadingTimer) {
+      window.clearInterval(loadingTimer);
+      loadingTimer = 0;
+    }
+  }
+
+  function startLoadingTimer(reset = false) {
+    if (reset || loadingStartedAt === null) {
+      loadingStartedAt = performance.now();
+    }
+    renderLoadingStatus();
+    if (reset) stopLoadingTimer();
+    if (!loadingTimer) {
+      loadingTimer = window.setInterval(renderLoadingStatus, 1000);
+    }
+  }
+
   function setActiveView(view) {
     currentView = view;
     const inSettings = view === "settings";
@@ -136,6 +190,11 @@
     setSvgHidden(refs.iconClose, !inSettings);
     refs.settingsBtn.setAttribute("aria-expanded", String(inSettings));
     refs.settingsBtn.setAttribute("aria-label", inSettings ? "Close settings" : "Open settings");
+    if (view === "loading") {
+      startLoadingTimer(false);
+    } else {
+      stopLoadingTimer();
+    }
     syncJumpButton();
   }
 
@@ -151,11 +210,15 @@
     refs.modelChip.textContent = s.modelChip || "";
     refs.modelChip.title = s.modelChip || "";
     refs.modelChip.hidden = !hasChip;
+    loadingStatusBase = s.loadingStatus || "";
+    if (!s.streaming) loadingStartedAt = null;
     refs.loadingModel.textContent = s.modelChip || "";
     refs.loadingModel.hidden = !hasChip;
 
     refs.streamingBadge.hidden = !s.streaming;
     refs.stopBtn.hidden = !s.showStop;
+    refs.retryBtn.hidden = !s.showRetry;
+    refs.errorRetryBtn.hidden = !s.showErrorRetry;
     refs.copyAllBtn.hidden = !s.showCopyAll;
     refs.clearBtn.hidden = !s.showClear;
 
@@ -198,12 +261,22 @@
   }
 
   function renderMath(root) {
-    if (!window.katex || typeof window.katex.render !== "function") return;
+    if (!window.katex) return;
+    const canCache = typeof window.katex.renderToString === "function";
     for (const el of root.querySelectorAll(".math-inline, .math-display")) {
-      window.katex.render(el.getAttribute("data-tex") || "", el, {
-        displayMode: el.classList.contains("math-display"),
-        throwOnError: false,
-      });
+      const tex = el.getAttribute("data-tex") || "";
+      const displayMode = el.classList.contains("math-display");
+      if (canCache) {
+        const key = `${displayMode ? "1" : "0"}:${tex}`;
+        let html = katexCache.get(key);
+        if (html === undefined) {
+          html = window.katex.renderToString(tex, { displayMode, throwOnError: false });
+          katexCache.set(key, html);
+        }
+        el.innerHTML = html;
+      } else if (typeof window.katex.render === "function") {
+        window.katex.render(tex, el, { displayMode, throwOnError: false });
+      }
     }
   }
 
@@ -237,6 +310,7 @@
 
   function clearOutputDom() {
     clearPendingHtml();
+    katexCache.clear();
     hasOutput = false;
     pinned = true;
     refs.outputEl.replaceChildren();
@@ -382,7 +456,9 @@
       }, 2000);
     });
 
+    refs.errorRetryBtn.addEventListener("click", () => void invoke("retry_last_capture").catch(() => {}));
     refs.errorSettingsBtn.addEventListener("click", () => void openSettings());
+    refs.retryBtn.addEventListener("click", () => void invoke("retry_last_capture").catch(() => {}));
     refs.errorDismissBtn.addEventListener("click", async () => applyState(await invoke("ui_dismiss_error")));
     refs.setupKeyBtn.addEventListener("click", () => void openSettings());
     refs.actionFullBtn.addEventListener("click", () => void invoke("trigger_capture_full").catch(() => {}));
@@ -486,6 +562,42 @@
 
     refs.opacitySlider.addEventListener("input", () => syncOpacitySlider(refs.opacitySlider.value));
 
+    refs.settingsPanel.addEventListener("focusin", (e) => {
+      if (e.target.matches?.('input[id^="hk-"]')) {
+        void invoke("ui_hotkey_capture", { active: true }).catch(() => {});
+      }
+    });
+
+    refs.settingsPanel.addEventListener("focusout", (e) => {
+      if (
+        e.target.matches?.('input[id^="hk-"]') &&
+        !e.relatedTarget?.matches?.('input[id^="hk-"]')
+      ) {
+        void invoke("ui_hotkey_capture", { active: false }).catch(() => {});
+      }
+    });
+
+    window.addEventListener("blur", () => {
+      if (document.activeElement?.matches?.('input[id^="hk-"]')) {
+        document.activeElement.blur();
+      }
+    });
+
+    refs.settingsPanel.addEventListener("keydown", (e) => {
+      if (!e.target.matches?.('input[id^="hk-"]')) return;
+      if (e.isComposing || e.key === "Tab" || e.key === "Escape") return;
+      e.preventDefault();
+      if (
+        (e.key === "Backspace" || e.key === "Delete") &&
+        !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey
+      ) {
+        e.target.value = "";
+        return;
+      }
+      const combo = comboFromEvent(e);
+      if (combo) e.target.value = combo;
+    });
+
     refs.settingsPanel.addEventListener("blur", (e) => syncAria(e.target, true), true);
     refs.settingsPanel.addEventListener("input", (e) => {
       if (e.target.hasAttribute?.("aria-invalid")) syncAria(e.target, false);
@@ -547,6 +659,7 @@
       modelChip: id("model-chip"),
       streamingBadge: id("streaming-badge"),
       stopBtn: id("stop-btn"),
+      retryBtn: id("retry-btn"),
       copyAllBtn: id("copy-all-btn"),
       iconCopy: id("icon-copy"),
       iconCheck: id("icon-check"),
@@ -559,9 +672,11 @@
       settingsPanel: id("settings-panel"),
       errorBox: id("error-box"),
       errorText: id("error-text"),
+      errorRetryBtn: id("error-retry-btn"),
       errorSettingsBtn: id("error-settings-btn"),
       errorDismissBtn: id("error-dismiss-btn"),
       loadingState: id("loading-state"),
+      loadingStatus: id("loading-status"),
       loadingModel: id("loading-model"),
       outputEl: id("output"),
       emptyState: id("empty-state"),
@@ -623,44 +738,20 @@
       listen("models-synced", (e) => applyModelsPayload(e.payload)),
       listen("ai-start", () => {
         clearOutputDom();
-        refs.copyAllBtn.hidden = true;
-        refs.clearBtn.hidden = true;
-        refs.streamingBadge.hidden = false;
-        refs.stopBtn.hidden = false;
-        shell.dataset.streaming = "true";
-        setActiveView("loading");
+        loadingStatusBase = "";
+        loadingStartedAt = performance.now();
+        if (currentView === "loading") startLoadingTimer(true);
       }),
       listen("ai-html", (e) => {
         pendingHtml = e.payload || "";
         if (!htmlRafId) htmlRafId = window.requestAnimationFrame(flushPendingHtml);
       }),
-      listen("ai-done", () => {
-        flushPendingHtml();
-        refs.streamingBadge.hidden = true;
-        refs.stopBtn.hidden = true;
-        refs.copyAllBtn.hidden = !hasOutput;
-        refs.clearBtn.hidden = !hasOutput;
-        shell.dataset.streaming = "false";
-        if (hasOutput) setActiveView("output");
-      }),
+      listen("ai-done", () => flushPendingHtml()),
       listen("ai-clear", () => {
+        loadingStatusBase = "";
+        loadingStartedAt = null;
+        stopLoadingTimer();
         clearOutputDom();
-        refs.streamingBadge.hidden = true;
-        refs.stopBtn.hidden = true;
-        refs.copyAllBtn.hidden = true;
-        refs.clearBtn.hidden = true;
-        shell.dataset.streaming = "false";
-        setActiveView("empty");
-      }),
-      listen("ai-error", (e) => {
-        clearPendingHtml();
-        refs.errorText.textContent = e.payload || "Unknown error";
-        refs.streamingBadge.hidden = true;
-        refs.stopBtn.hidden = true;
-        refs.copyAllBtn.hidden = true;
-        refs.clearBtn.hidden = false;
-        shell.dataset.streaming = "false";
-        setActiveView("error");
       }),
       listen("scroll-overlay", (e) => {
         refs.scrollArea.scrollBy({

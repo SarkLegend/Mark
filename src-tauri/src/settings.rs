@@ -218,11 +218,8 @@ pub fn infer_provider_from_url(base_url: &str) -> String {
 }
 
 pub fn provider_defaults(provider: &str) -> (&'static str, &'static str) {
-    match provider {
-        "eide" => (EIDE_BASE_URL, EIDE_DEFAULT_MODEL),
-        "coarena" => (COARENA_BASE_URL, COARENA_DEFAULT_MODEL),
-        _ => (HEXIDE_BASE_URL, HEXIDE_DEFAULT_MODEL),
-    }
+    let spec = provider_spec(provider);
+    (spec.base_url, spec.model)
 }
 
 pub fn provider_display_name(provider: &str) -> &'static str {
@@ -388,6 +385,9 @@ pub fn save_to_path(path: &Path, settings: &Settings) -> Result<Settings, String
     normalized.reasoning_effort = normalize_reasoning_effort(&normalized.reasoning_effort);
     normalized.base_url = normalized.base_url.trim().trim_end_matches('/').to_string();
     if normalized.base_url.is_empty() {
+        if def_url.is_empty() {
+            return Err("Base URL is required for Custom provider".into());
+        }
         normalized.base_url = def_url.into();
     }
     if normalized.model.trim().is_empty() {
@@ -608,5 +608,49 @@ mod tests {
         assert_eq!(HOTKEY_SPECS.len(), 8);
         assert_eq!(provider_display_name("custom"), "Custom provider");
         assert_eq!(provider_spec("custom").label, "Custom");
+    }
+
+    #[test]
+    fn custom_provider_rejects_blank_base_url_and_never_falls_back_to_hexide() {
+        assert_eq!(provider_defaults("custom"), ("", ""));
+        assert_eq!(provider_defaults("hexide"), (HEXIDE_BASE_URL, HEXIDE_DEFAULT_MODEL));
+        assert_eq!(provider_defaults("eide"), (EIDE_BASE_URL, EIDE_DEFAULT_MODEL));
+        assert_eq!(provider_defaults("coarena"), (COARENA_BASE_URL, COARENA_DEFAULT_MODEL));
+
+        let dir = temp_dir("custom_blank");
+        let path = dir.join("settings.json");
+
+        for blank in ["", "   ", "///"] {
+            let err = save_to_path(
+                &path,
+                &Settings {
+                    provider: "custom".into(),
+                    base_url: blank.into(),
+                    model: "local-model".into(),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+            assert!(err.contains("Base URL"), "unexpected error: {err}");
+            assert!(err.contains("Custom"), "unexpected error: {err}");
+            assert!(!path.exists());
+            assert!(!dir.join("settings.json.tmp").exists());
+        }
+
+        let saved = save_to_path(
+            &path,
+            &Settings {
+                provider: "custom".into(),
+                base_url: "https://my.local/v1/".into(),
+                model: String::new(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(saved.provider, "custom");
+        assert_eq!(saved.base_url, "https://my.local/v1");
+        assert_eq!(saved.model, "");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

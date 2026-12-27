@@ -1,5 +1,16 @@
 use tauri::WebviewWindow;
 
+pub const SINGLE_INSTANCE_MUTEX: &str = r"Local\MarkOverlaySingleInstance";
+const WIN32_ERROR_ACCESS_DENIED: u32 = 5;
+const WIN32_ERROR_ALREADY_EXISTS: u32 = 183;
+
+pub fn is_duplicate_instance_error(win32_error: u32) -> bool {
+    matches!(
+        win32_error,
+        WIN32_ERROR_ALREADY_EXISTS | WIN32_ERROR_ACCESS_DENIED
+    )
+}
+
 pub fn encode_utf16_nul(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -8,11 +19,15 @@ pub fn encode_utf16_nul(text: &str) -> Vec<u16> {
 mod win {
     use super::WebviewWindow;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND};
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, GlobalFree, ERROR_ACCESS_DENIED, HANDLE, HWND,
+    };
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
     use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::WindowsAndMessaging::{
         GetWindowLongPtrW, IsWindowVisible, SetForegroundWindow, SetWindowDisplayAffinity,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED,
@@ -169,11 +184,71 @@ mod win {
 
         Ok(())
     }
+
+    pub struct SingleInstanceGuard {
+        handle: Option<HANDLE>,
+    }
+
+    impl SingleInstanceGuard {
+        pub(super) fn empty() -> Self {
+            Self { handle: None }
+        }
+    }
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if let Some(handle) = self.handle.take() {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+            }
+        }
+    }
+
+    pub fn acquire_named_mutex(name: &str) -> Result<Option<SingleInstanceGuard>, String> {
+        if name.is_empty() {
+            return Err("mutex name must not be empty".into());
+        }
+        let wide = super::encode_utf16_nul(name);
+        // bInitialOwner=false avoids abandoned-mutex state on crash; closing the last handle releases the mutex.
+        match unsafe { CreateMutexW(None, false, PCWSTR(wide.as_ptr())) } {
+            Ok(handle) => {
+                let last = unsafe { GetLastError() }.0;
+                if super::is_duplicate_instance_error(last) {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    Ok(None)
+                } else {
+                    Ok(Some(SingleInstanceGuard {
+                        handle: Some(handle),
+                    }))
+                }
+            }
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => Ok(None),
+            Err(e) => Err(format!("CreateMutexW failed: {e}")),
+        }
+    }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod win {
     use super::WebviewWindow;
+
+    pub struct SingleInstanceGuard;
+
+    impl SingleInstanceGuard {
+        pub(super) fn empty() -> Self {
+            Self
+        }
+    }
+
+    pub fn acquire_named_mutex(name: &str) -> Result<Option<SingleInstanceGuard>, String> {
+        if name.is_empty() {
+            return Err("mutex name must not be empty".into());
+        }
+        Ok(Some(SingleInstanceGuard))
+    }
 
     pub fn apply_mode(window: &WebviewWindow, interactive: bool) -> Result<(), String> {
         let _ = window.set_skip_taskbar(true);
@@ -202,7 +277,16 @@ mod win {
 
 pub use win::{
     apply_mode, copy_text_to_clipboard, focus_window, hide_window, show_window_no_activate,
+    SingleInstanceGuard,
 };
+
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    match win::acquire_named_mutex(SINGLE_INSTANCE_MUTEX) {
+        Ok(guard) => guard,
+        // Fail open on unexpected kernel error rather than blocking launch.
+        Err(_) => Some(SingleInstanceGuard::empty()),
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -214,5 +298,33 @@ mod tests {
         assert_eq!(encode_utf16_nul("abc"), vec![b'a' as u16, b'b' as u16, b'c' as u16, 0]);
         assert_eq!(encode_utf16_nul("Пр"), vec![0x041F, 0x0440, 0]);
         assert_eq!(encode_utf16_nul("🚀"), vec![0xD83D, 0xDE80, 0]);
+    }
+
+    #[test]
+    fn duplicate_instance_error_and_mutex_name_helpers() {
+        assert_eq!(SINGLE_INSTANCE_MUTEX, r"Local\MarkOverlaySingleInstance");
+        assert_eq!(encode_utf16_nul(SINGLE_INSTANCE_MUTEX).last(), Some(&0));
+        assert!(is_duplicate_instance_error(183));
+        assert!(is_duplicate_instance_error(5));
+        assert!(!is_duplicate_instance_error(0));
+        assert!(!is_duplicate_instance_error(2));
+        assert!(win::acquire_named_mutex("").is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn named_mutex_blocks_second_acquire_until_dropped() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let name = format!(r"Local\MarkSingleInstanceTest_{}_{}", std::process::id(), nanos);
+
+        let g1 = win::acquire_named_mutex(&name).unwrap();
+        assert!(g1.is_some());
+        assert!(win::acquire_named_mutex(&name).unwrap().is_none());
+        drop(g1);
+        let g2 = win::acquire_named_mutex(&name).unwrap();
+        assert!(g2.is_some());
     }
 }
