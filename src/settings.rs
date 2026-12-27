@@ -136,6 +136,10 @@ pub const HOTKEY_SPECS: &[HotkeySpec] = &[
         key: "toggleTray",
         label: "Show / Hide Tray",
     },
+    HotkeySpec {
+        key: "copyAll",
+        label: "Copy Last Answer",
+    },
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -149,6 +153,7 @@ pub struct HotkeyConfig {
     pub scroll_down: String,
     pub cancel_clear: String,
     pub toggle_tray: String,
+    pub copy_all: String,
 }
 
 impl Default for HotkeyConfig {
@@ -162,8 +167,25 @@ impl Default for HotkeyConfig {
             scroll_down: "Ctrl+Alt+Down".into(),
             cancel_clear: "Ctrl+Alt+X".into(),
             toggle_tray: "Ctrl+Alt+T".into(),
+            copy_all: "Ctrl+Alt+C".into(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ProviderProfile {
+    pub model: String,
+    pub reasoning_effort: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -176,6 +198,10 @@ pub struct Settings {
     pub system_prompt: String,
     pub opacity: f64,
     pub hotkeys: HotkeyConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<WindowBounds>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub provider_profiles: HashMap<String, ProviderProfile>,
 }
 
 impl Default for Settings {
@@ -188,8 +214,105 @@ impl Default for Settings {
             system_prompt: DEFAULT_SYSTEM_PROMPT.into(),
             opacity: 0.82,
             hotkeys: HotkeyConfig::default(),
+            window: None,
+            provider_profiles: HashMap::new(),
         }
     }
+}
+
+pub fn clamp_window_bounds(
+    bounds: WindowBounds,
+    work_areas: &[WindowBounds],
+    min_w: i32,
+    min_h: i32,
+) -> Option<WindowBounds> {
+    if bounds.width <= 0 || bounds.height <= 0 || work_areas.is_empty() {
+        return None;
+    }
+    let bx0 = bounds.x as i64;
+    let by0 = bounds.y as i64;
+    let bx1 = bx0 + bounds.width as i64;
+    let by1 = by0 + bounds.height as i64;
+
+    let mut best: Option<(i64, WindowBounds)> = None;
+    for &wa in work_areas {
+        if wa.width <= 0 || wa.height <= 0 {
+            continue;
+        }
+        let wx0 = wa.x as i64;
+        let wy0 = wa.y as i64;
+        let wx1 = wx0 + wa.width as i64;
+        let wy1 = wy0 + wa.height as i64;
+        let ix = bx1.min(wx1) - bx0.max(wx0);
+        let iy = by1.min(wy1) - by0.max(wy0);
+        if ix >= 32 && iy >= 32 {
+            let area = ix * iy;
+            if best.is_none_or(|(best_area, _)| area > best_area) {
+                best = Some((area, wa));
+            }
+        }
+    }
+
+    let (_, wa) = best?;
+    let wx0 = wa.x as i64;
+    let wy0 = wa.y as i64;
+    let wa_w = wa.width as i64;
+    let wa_h = wa.height as i64;
+    let eff_min_w = (min_w.max(1) as i64).min(wa_w);
+    let eff_min_h = (min_h.max(1) as i64).min(wa_h);
+    let w = (bounds.width as i64).clamp(eff_min_w, wa_w);
+    let h = (bounds.height as i64).clamp(eff_min_h, wa_h);
+    let x = bx0.clamp(wx0, wx0 + wa_w - w);
+    let y = by0.clamp(wy0, wy0 + wa_h - h);
+    Some(WindowBounds {
+        x: x as i32,
+        y: y as i32,
+        width: w as i32,
+        height: h as i32,
+    })
+}
+
+fn normalize_provider_profiles(
+    map: HashMap<String, ProviderProfile>,
+) -> HashMap<String, ProviderProfile> {
+    let mut out = HashMap::with_capacity(map.len());
+    for (k, p) in map {
+        let key = k.trim().to_ascii_lowercase();
+        if !matches!(key.as_str(), "hexide" | "eide" | "coarena" | "custom") {
+            continue;
+        }
+        let model = p.model.trim();
+        if model.is_empty() {
+            continue;
+        }
+        out.insert(
+            key,
+            ProviderProfile {
+                model: model.to_string(),
+                reasoning_effort: normalize_reasoning_effort(&p.reasoning_effort),
+            },
+        );
+    }
+    out
+}
+
+pub fn record_provider_profile(
+    profiles: &mut HashMap<String, ProviderProfile>,
+    provider: &str,
+    model: &str,
+    reasoning_effort: &str,
+) {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    profiles.insert(
+        normalize_provider(provider),
+        ProviderProfile {
+            model: trimmed.to_string(),
+            reasoning_effort: normalize_reasoning_effort(reasoning_effort),
+        },
+    );
 }
 
 pub fn normalize_provider(value: &str) -> String {
@@ -269,6 +392,39 @@ pub fn plan_provider_switch(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderSwitchWithProfile {
+    pub plan: ProviderSwitchPlan,
+    pub reasoning_effort: String,
+    pub restored_from_profile: bool,
+}
+
+pub fn plan_provider_switch_with_profiles(
+    provider: &str,
+    current_base_url: &str,
+    current_model: &str,
+    profiles: &HashMap<String, ProviderProfile>,
+) -> ProviderSwitchWithProfile {
+    let mut plan = plan_provider_switch(provider, current_base_url, current_model);
+    if let Some(profile) = profiles.get(&plan.provider) {
+        let model = profile.model.trim();
+        if !model.is_empty() {
+            plan.model = Some(model.to_string());
+            plan.effective_model = model.to_string();
+            return ProviderSwitchWithProfile {
+                plan,
+                reasoning_effort: normalize_reasoning_effort(&profile.reasoning_effort),
+                restored_from_profile: true,
+            };
+        }
+    }
+    ProviderSwitchWithProfile {
+        plan,
+        reasoning_effort: DEFAULT_REASONING_EFFORT.into(),
+        restored_from_profile: false,
+    }
+}
+
 pub fn provider_defaults(provider: &str) -> (&'static str, &'static str) {
     let spec = provider_spec(provider);
     (spec.base_url, spec.model)
@@ -308,17 +464,21 @@ pub fn effort_label(value: &str) -> &str {
 pub fn pick_model_from_pool(
     current: &str,
     pool: &[String],
+    model_vision: &HashMap<String, bool>,
     user_edited: bool,
 ) -> Option<String> {
-    let first = pool.first()?;
-    let cur = current.trim();
-    if cur.is_empty() {
-        return Some(first.clone());
-    }
-    if pool.iter().any(|m| m == cur) {
+    if pool.is_empty() {
         return None;
     }
-    (!user_edited).then(|| first.clone())
+    let cur = current.trim();
+    if !cur.is_empty() && (user_edited || pool.iter().any(|m| m == cur)) {
+        return None;
+    }
+    let best = pool
+        .iter()
+        .find(|m| model_vision.get(m.as_str()) != Some(&false))
+        .or_else(|| pool.first())?;
+    Some(best.clone())
 }
 
 pub fn reconcile_effort_for_model(
@@ -485,6 +645,7 @@ pub fn load_from_path(path: &Path) -> Settings {
     };
     parsed.opacity = clamp_opacity(parsed.opacity);
     parsed.reasoning_effort = normalize_reasoning_effort(&parsed.reasoning_effort);
+    parsed.provider_profiles = normalize_provider_profiles(parsed.provider_profiles);
     parsed
 }
 
@@ -494,6 +655,7 @@ pub fn save_to_path(path: &Path, settings: &Settings) -> Result<Settings, String
     let (def_url, def_model) = provider_defaults(&normalized.provider);
     normalized.opacity = clamp_opacity(normalized.opacity);
     normalized.reasoning_effort = normalize_reasoning_effort(&normalized.reasoning_effort);
+    normalized.provider_profiles = normalize_provider_profiles(normalized.provider_profiles);
     normalized.base_url = normalized.base_url.trim().trim_end_matches('/').to_string();
     if normalized.base_url.is_empty() {
         if def_url.is_empty() {
@@ -629,6 +791,13 @@ mod tests {
             system_prompt: "Short".into(),
             opacity: 0.1,
             hotkeys: HotkeyConfig::default(),
+            window: Some(WindowBounds {
+                x: -100,
+                y: 50,
+                width: 480,
+                height: 620,
+            }),
+            provider_profiles: HashMap::new(),
         };
         let saved = save_to_path(&path, &input).unwrap();
         assert_eq!(saved.provider, "eide");
@@ -636,6 +805,16 @@ mod tests {
         assert_eq!(saved.base_url, "https://api.eide.pro/v1");
         assert_eq!(saved.reasoning_effort, "xhigh");
         assert_eq!(saved.hotkeys.toggle_tray, "Ctrl+Alt+T");
+        assert_eq!(saved.hotkeys.copy_all, "Ctrl+Alt+C");
+        assert_eq!(
+            saved.window,
+            Some(WindowBounds {
+                x: -100,
+                y: 50,
+                width: 480,
+                height: 620,
+            })
+        );
         assert!(!dir.join("settings.json.tmp").exists());
 
         let loaded = load_from_path(&path);
@@ -692,6 +871,9 @@ mod tests {
         assert_eq!(loaded.reasoning_effort, "default");
         assert_eq!(loaded.hotkeys.capture_full, "Ctrl+Alt+S");
         assert_eq!(loaded.hotkeys.toggle_tray, "Ctrl+Alt+T");
+        assert_eq!(loaded.hotkeys.copy_all, "Ctrl+Alt+C");
+        assert_eq!(loaded.window, None);
+        assert!(loaded.provider_profiles.is_empty());
 
         let legacy_hk_path = dir.join("legacy_hk.json");
         fs::write(
@@ -703,6 +885,7 @@ mod tests {
         assert_eq!(legacy_hk.hotkeys.capture_full, "Ctrl+Alt+S");
         assert_eq!(legacy_hk.hotkeys.cancel_clear, "Ctrl+Alt+X");
         assert_eq!(legacy_hk.hotkeys.toggle_tray, "Ctrl+Alt+T");
+        assert_eq!(legacy_hk.hotkeys.copy_all, "Ctrl+Alt+C");
 
         let legacy_path = dir.join("legacy.json");
         fs::write(&legacy_path, r#"{"baseUrl": "https://coarena.ai/api/v1"}"#).unwrap();
@@ -742,7 +925,7 @@ mod tests {
         assert!(!empty_pref.from_api);
         assert_eq!(empty_pref.selected, "default");
         assert_eq!(PROVIDERS.len(), 4);
-        assert_eq!(HOTKEY_SPECS.len(), 8);
+        assert_eq!(HOTKEY_SPECS.len(), 9);
         assert_eq!(provider_display_name("custom"), "Custom provider");
         assert_eq!(provider_spec("custom").label, "Custom");
     }
@@ -930,17 +1113,52 @@ mod tests {
     #[test]
     fn pick_model_from_pool_and_reconcile_effort_handle_edge_cases() {
         let pool = vec!["gpt-6-1-sol".to_string(), "gpt-6-luna".to_string()];
+        let no_vision = HashMap::new();
 
-        assert_eq!(pick_model_from_pool("", &[], false), None);
-        assert_eq!(pick_model_from_pool("old", &[], false), None);
-        assert_eq!(pick_model_from_pool("  ", &pool, true), Some("gpt-6-1-sol".into()));
-        assert_eq!(pick_model_from_pool("gpt-6-luna", &pool, false), None);
-        assert_eq!(pick_model_from_pool("gpt-6-luna", &pool, true), None);
+        assert_eq!(pick_model_from_pool("", &[], &no_vision, false), None);
+        assert_eq!(pick_model_from_pool("old", &[], &no_vision, false), None);
         assert_eq!(
-            pick_model_from_pool("stale-default", &pool, false),
+            pick_model_from_pool("  ", &pool, &no_vision, true),
             Some("gpt-6-1-sol".into())
         );
-        assert_eq!(pick_model_from_pool("my-custom-model", &pool, true), None);
+        assert_eq!(pick_model_from_pool("gpt-6-luna", &pool, &no_vision, false), None);
+        assert_eq!(pick_model_from_pool("gpt-6-luna", &pool, &no_vision, true), None);
+        assert_eq!(
+            pick_model_from_pool("stale-default", &pool, &no_vision, false),
+            Some("gpt-6-1-sol".into())
+        );
+        assert_eq!(pick_model_from_pool("my-custom-model", &pool, &no_vision, true), None);
+
+        // Vision preference skips explicitly false models and falls back to pool[0] if all false.
+        let pool3 = vec![
+            "text-only".to_string(),
+            "unknown-cap".to_string(),
+            "vision-ok".to_string(),
+        ];
+        let mixed_vis = HashMap::from([
+            ("text-only".to_string(), false),
+            ("vision-ok".to_string(), true),
+        ]);
+        assert_eq!(
+            pick_model_from_pool("", &pool3, &mixed_vis, false),
+            Some("unknown-cap".into())
+        );
+        let first_false_second_true = HashMap::from([
+            ("gpt-6-1-sol".to_string(), false),
+            ("gpt-6-luna".to_string(), true),
+        ]);
+        assert_eq!(
+            pick_model_from_pool("stale", &pool, &first_false_second_true, false),
+            Some("gpt-6-luna".into())
+        );
+        let all_false = HashMap::from([
+            ("gpt-6-1-sol".to_string(), false),
+            ("gpt-6-luna".to_string(), false),
+        ]);
+        assert_eq!(
+            pick_model_from_pool("", &pool, &all_false, false),
+            Some("gpt-6-1-sol".into())
+        );
 
         let discovered = HashMap::from([(
             "gpt-6-1-sol".to_string(),
@@ -951,5 +1169,206 @@ mod tests {
         assert_eq!(reconcile_effort_for_model("gpt-6-1-sol", "high", &discovered), "high");
         assert_eq!(reconcile_effort_for_model("gpt-6-1-sol", "xhigh", &discovered), "default");
         assert_eq!(reconcile_effort_for_model("unknown-model", "xhigh", &discovered), "xhigh");
+    }
+
+    #[test]
+    fn clamp_window_bounds_handles_multimonitor_overhang_and_offscreen() {
+        let areas = vec![
+            WindowBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1040,
+            },
+            WindowBounds {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1040,
+            },
+        ];
+
+        assert_eq!(
+            clamp_window_bounds(
+                WindowBounds {
+                    x: -1200,
+                    y: 120,
+                    width: 440,
+                    height: 560,
+                },
+                &areas,
+                340,
+                320
+            ),
+            Some(WindowBounds {
+                x: -1200,
+                y: 120,
+                width: 440,
+                height: 560,
+            })
+        );
+        // Partial overhang clamps back inside the monitor.
+        assert_eq!(
+            clamp_window_bounds(
+                WindowBounds {
+                    x: 1800,
+                    y: 800,
+                    width: 440,
+                    height: 560,
+                },
+                &areas,
+                340,
+                320
+            ),
+            Some(WindowBounds {
+                x: 1480,
+                y: 480,
+                width: 440,
+                height: 560,
+            })
+        );
+        // Undersized rect grows to min; oversized shrinks to work area.
+        assert_eq!(
+            clamp_window_bounds(
+                WindowBounds {
+                    x: 10,
+                    y: 10,
+                    width: 100,
+                    height: 100,
+                },
+                &areas,
+                340,
+                320
+            ),
+            Some(WindowBounds {
+                x: 10,
+                y: 10,
+                width: 340,
+                height: 320,
+            })
+        );
+        assert_eq!(
+            clamp_window_bounds(
+                WindowBounds {
+                    x: -50,
+                    y: -50,
+                    width: 3000,
+                    height: 2000,
+                },
+                &areas,
+                340,
+                320
+            ),
+            Some(WindowBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1040,
+            })
+        );
+        // Disconnected monitor, sliver < 32px, and invalid sizes return None.
+        assert_eq!(
+            clamp_window_bounds(
+                WindowBounds {
+                    x: 5000,
+                    y: 5000,
+                    width: 440,
+                    height: 560,
+                },
+                &areas,
+                340,
+                320
+            ),
+            None
+        );
+        assert_eq!(
+            clamp_window_bounds(
+                WindowBounds {
+                    x: 1900,
+                    y: 100,
+                    width: 440,
+                    height: 560,
+                },
+                &areas,
+                340,
+                320
+            ),
+            None
+        );
+        assert_eq!(
+            clamp_window_bounds(
+                WindowBounds {
+                    x: 10,
+                    y: 10,
+                    width: 0,
+                    height: 560,
+                },
+                &areas,
+                340,
+                320
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn provider_profiles_roundtrip_and_restore_on_switch() {
+        let mut profiles = HashMap::new();
+        record_provider_profile(&mut profiles, "CoArena", " gpt-6-luna ", "HIGH");
+        record_provider_profile(&mut profiles, "Custom", " local-vlm ", "low");
+
+        let sw = plan_provider_switch_with_profiles("coarena", HEXIDE_BASE_URL, "x", &profiles);
+        assert!(sw.restored_from_profile);
+        assert_eq!(sw.plan.base_url.as_deref(), Some(COARENA_BASE_URL));
+        assert_eq!(sw.plan.model.as_deref(), Some("gpt-6-luna"));
+        assert_eq!(sw.plan.effective_model, "gpt-6-luna");
+        assert_eq!(sw.reasoning_effort, "high");
+
+        // Built-in -> custom still clears built-in base_url while restoring saved custom model.
+        let sw_custom = plan_provider_switch_with_profiles("custom", HEXIDE_BASE_URL, "x", &profiles);
+        assert!(sw_custom.restored_from_profile);
+        assert_eq!(sw_custom.plan.base_url.as_deref(), Some(""));
+        assert_eq!(sw_custom.plan.model.as_deref(), Some("local-vlm"));
+        assert_eq!(sw_custom.reasoning_effort, "low");
+
+        // Empty custom profile keeps clearing both fields.
+        let sw_custom_empty =
+            plan_provider_switch_with_profiles("custom", HEXIDE_BASE_URL, "x", &HashMap::new());
+        assert!(!sw_custom_empty.restored_from_profile);
+        assert_eq!(sw_custom_empty.plan.base_url.as_deref(), Some(""));
+        assert_eq!(sw_custom_empty.plan.model.as_deref(), Some(""));
+
+        let dir = temp_dir("profiles");
+        let path = dir.join("settings.json");
+        let s = Settings {
+            provider_profiles: HashMap::from([
+                (
+                    " COARENA ".to_string(),
+                    ProviderProfile {
+                        model: " my-model ".into(),
+                        reasoning_effort: "MAX".into(),
+                    },
+                ),
+                (
+                    "bogus".to_string(),
+                    ProviderProfile {
+                        model: "ignored".into(),
+                        reasoning_effort: "low".into(),
+                    },
+                ),
+            ]),
+            ..Default::default()
+        };
+        let saved = save_to_path(&path, &s).unwrap();
+        assert_eq!(saved.provider_profiles.len(), 1);
+        assert_eq!(
+            saved.provider_profiles.get("coarena"),
+            Some(&ProviderProfile {
+                model: "my-model".into(),
+                reasoning_effort: "max".into(),
+            })
+        );
+        assert_eq!(load_from_path(&path).provider_profiles, saved.provider_profiles);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

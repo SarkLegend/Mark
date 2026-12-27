@@ -166,6 +166,17 @@ pub fn filter_model_pool<'a>(
         .collect()
 }
 
+pub fn format_model_option_label<'a>(
+    model: &'a str,
+    model_vision: &HashMap<String, bool>,
+) -> std::borrow::Cow<'a, str> {
+    if model_vision.get(model) == Some(&false) {
+        std::borrow::Cow::Owned(format!("{model} (text only)"))
+    } else {
+        std::borrow::Cow::Borrowed(model)
+    }
+}
+
 pub fn format_model_chip(model: &str, effort: &str) -> String {
     let m = model.trim();
     if m.is_empty() {
@@ -552,6 +563,9 @@ pub struct SettingsFormState {
     pub model: TextFieldState,
     pub synced_models: Vec<String>,
     pub synced_efforts: HashMap<String, Vec<String>>,
+    pub synced_vision: HashMap<String, bool>,
+    pub draft_profiles: HashMap<String, settings::ProviderProfile>,
+    pub draft_custom_url: String,
     pub model_dirty: bool,
     pub model_filter_active: bool,
     pub sync_pending_on_blur: bool,
@@ -579,6 +593,18 @@ impl SettingsFormState {
         key_read_error: Option<String>,
     ) -> Self {
         let provider = settings::normalize_provider(&s.provider);
+        let mut draft_profiles = s.provider_profiles.clone();
+        settings::record_provider_profile(
+            &mut draft_profiles,
+            &provider,
+            &s.model,
+            &s.reasoning_effort,
+        );
+        let draft_custom_url = if provider == "custom" {
+            s.base_url.clone()
+        } else {
+            String::new()
+        };
         let resolved = settings::resolve_effort_options(
             &provider,
             &s.model,
@@ -594,6 +620,9 @@ impl SettingsFormState {
             model: TextFieldState::new(s.model.clone(), false, false),
             synced_models: Vec::new(),
             synced_efforts: HashMap::new(),
+            synced_vision: HashMap::new(),
+            draft_profiles,
+            draft_custom_url,
             model_dirty: false,
             model_filter_active: false,
             sync_pending_on_blur: false,
@@ -637,6 +666,8 @@ impl SettingsFormState {
             system_prompt: self.system_prompt.text.clone(),
             opacity: settings::clamp_opacity(self.opacity),
             hotkeys: self.hotkeys.clone(),
+            window: None,
+            provider_profiles: HashMap::new(),
         }
     }
 }
@@ -864,5 +895,25 @@ mod tests {
 
         // Non-matching query with active filter returns empty.
         assert!(filter_model_pool(&pool, "does-not-exist", true).is_empty());
+    }
+
+    #[test]
+    fn format_model_option_label_tags_only_explicit_non_vision() {
+        let vision = HashMap::from([
+            ("text-model".to_string(), false),
+            ("vision-model".to_string(), true),
+        ]);
+        assert_eq!(
+            format_model_option_label("text-model", &vision),
+            "text-model (text only)"
+        );
+        assert_eq!(
+            format_model_option_label("vision-model", &vision),
+            "vision-model"
+        );
+        assert_eq!(
+            format_model_option_label("unknown-model", &vision),
+            "unknown-model"
+        );
     }
 }

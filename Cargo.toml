@@ -1,6 +1,6 @@
 [package]
 name = "mark"
-version = "0.3.0"
+version = "0.3.1"
 description = "Portable Windows stealth AI overlay"
 authors = ["Mark"]
 edition = "2021"

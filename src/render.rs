@@ -4,10 +4,11 @@ use crate::markdown::{
 };
 use crate::settings::{self, HotkeyConfig, Settings};
 use crate::ui_state::{
-    filter_model_pool, format_model_chip, format_opacity_pct, DropdownKind, FocusTarget, HitId,
-    HitRegion, RectF, ScrollState, SettingsFormState, TextFieldState, UiState, ViewKind,
-    MAX_DROPDOWN_VISIBLE,
+    filter_model_pool, format_model_chip, format_model_option_label, format_opacity_pct,
+    DropdownKind, FocusTarget, HitId, HitRegion, RectF, ScrollState, SettingsFormState,
+    TextFieldState, UiState, ViewKind, MAX_DROPDOWN_VISIBLE,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::f32::consts::PI;
 use std::mem;
@@ -463,6 +464,7 @@ impl Renderer {
         ui: &UiState,
         settings: &Settings,
         pool_models: &[String],
+        pool_vision: &HashMap<String, bool>,
         active_hotkeys: &HotkeyConfig,
         form: Option<&SettingsFormState>,
         scroll: &mut ScrollState,
@@ -658,7 +660,7 @@ impl Renderer {
                 }
             }
         } else if ui.header_models_open {
-            let popup_hits = self.draw_header_models_popup(w, vp_rect, settings, ui, pool_models, &hits, hover);
+            let popup_hits = self.draw_header_models_popup(w, vp_rect, settings, ui, pool_models, pool_vision, &hits, hover);
             hits.extend(popup_hits);
         }
 
@@ -1830,7 +1832,8 @@ impl Renderer {
 
         // Card 3: Collapsible Global Hotkeys
         let hk_hdr_h = 36.0;
-        let hk_body_h = if form.hotkeys_open { 28.0 + 4.0 * 48.0 + 8.0 } else { 0.0 };
+        let hk_rows = settings::HOTKEY_SPECS.len().div_ceil(2) as f32;
+        let hk_body_h = if form.hotkeys_open { 28.0 + hk_rows * 48.0 + 8.0 } else { 0.0 };
         let card3 = RectF::new(x, y, inner_w, hk_hdr_h + hk_body_h);
         self.fill_round(card3, 10.0, C_SURFACE_CARD);
         self.stroke_round(card3, 10.0, C_BORDER_SUBTLE, 1.0);
@@ -1840,7 +1843,8 @@ impl Renderer {
         }
         let chev = if form.hotkeys_open { "▾" } else { "▸" };
         self.draw_text_simple(&format!("{chev}  Global Hotkeys"), &self.fmt.ui_12_semi.clone(), RectF::new(x + 12.0, y, 160.0, hk_hdr_h), C_TEXT_PRIMARY, false, true, false);
-        self.draw_text_simple("8 shortcuts", &self.fmt.ui_11.clone(), RectF::new(x + inner_w - 86.0, y, 74.0, hk_hdr_h), C_TEXT_MUTED, false, true, false);
+        let hk_count_lbl = format!("{} shortcuts", settings::HOTKEY_SPECS.len());
+        self.draw_text_simple(&hk_count_lbl, &self.fmt.ui_11.clone(), RectF::new(x + inner_w - 86.0, y, 74.0, hk_hdr_h), C_TEXT_MUTED, false, true, false);
         hits.push(HitRegion { rect: hdr_r, id: HitId::HotkeysToggle });
 
         if form.hotkeys_open {
@@ -2043,10 +2047,10 @@ impl Renderer {
         })
     }
 
-    fn draw_popup_list(
+    fn draw_popup_list<S: AsRef<str>>(
         &mut self,
         popup: RectF,
-        items: &[(usize, &str, bool)],
+        items: &[(usize, S, bool)],
         scroll_offset: usize,
         hover: Option<&HitId>,
         make_id: impl Fn(usize) -> HitId,
@@ -2077,7 +2081,7 @@ impl Renderer {
                 self.fill_round(rr, 5.0, rgba(56, 189, 248, 28));
             }
             self.draw_text_simple(
-                label,
+                label.as_ref(),
                 &if *selected { self.fmt.ui_11_semi.clone() } else { self.fmt.ui_11.clone() },
                 RectF::new(rr.x + 8.0, rr.y, (rr.w - 14.0).max(8.0), rr.h),
                 if hov { C_WHITE } else if *selected { C_BRAND_SOFT } else { C_TEXT_BODY },
@@ -2118,20 +2122,23 @@ impl Renderer {
         let Some(anchor) = existing_hits.iter().rev().find(|h| h.id == anchor_id).map(|h| h.rect) else {
             return Vec::new();
         };
-        let items: Vec<(usize, &str, bool)> = match kind {
+        let items: Vec<(usize, Cow<'_, str>, bool)> = match kind {
             DropdownKind::Provider => settings::PROVIDERS
                 .iter()
                 .enumerate()
-                .map(|(i, p)| (i, p.option_label, p.id == form.provider))
+                .map(|(i, p)| (i, Cow::Borrowed(p.option_label), p.id == form.provider))
                 .collect(),
             DropdownKind::Effort => form
                 .effort_options
                 .iter()
                 .enumerate()
-                .map(|(i, o)| (i, o.label.as_str(), o.value == form.selected_effort))
+                .map(|(i, o)| (i, Cow::Borrowed(o.label.as_str()), o.value == form.selected_effort))
                 .collect(),
             DropdownKind::SyncedModels => {
                 filter_model_pool(&form.synced_models, &form.model.text, form.model_filter_active)
+                    .into_iter()
+                    .map(|(i, m, sel)| (i, format_model_option_label(m, &form.synced_vision), sel))
+                    .collect()
             }
         };
         if items.is_empty() {
@@ -2163,6 +2170,7 @@ impl Renderer {
         settings: &Settings,
         ui: &UiState,
         pool_models: &[String],
+        pool_vision: &HashMap<String, bool>,
         existing_hits: &[HitRegion],
         hover: Option<&HitId>,
     ) -> Vec<HitRegion> {
@@ -2186,10 +2194,10 @@ impl Renderer {
         }
 
         let cur = settings.model.trim();
-        let items: Vec<(usize, &str, bool)> = pool_models
+        let items: Vec<(usize, Cow<'_, str>, bool)> = pool_models
             .iter()
             .enumerate()
-            .map(|(i, m)| (i, m.as_str(), m == cur))
+            .map(|(i, m)| (i, format_model_option_label(m, pool_vision), m == cur))
             .collect();
         let row_h = 25.0;
         let desired_h = (items.len().min(MAX_DROPDOWN_VISIBLE) as f32) * row_h + 8.0;

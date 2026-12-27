@@ -465,6 +465,7 @@ pub fn format_http_error(
 pub struct ProviderModelsInfo {
     pub models: Vec<String>,
     pub model_efforts: std::collections::HashMap<String, Vec<String>>,
+    pub model_vision: std::collections::HashMap<String, bool>,
 }
 
 pub fn format_reqwest_error(err: &reqwest::Error) -> String {
@@ -540,6 +541,15 @@ pub fn parse_models_response(val: &Value) -> ProviderModelsInfo {
 
         if item.is_string() {
             continue;
+        }
+
+        if let Some(vision) = item
+            .get("capabilities")
+            .and_then(|c| c.get("vision"))
+            .and_then(Value::as_bool)
+            .or_else(|| item.get("vision").and_then(Value::as_bool))
+        {
+            info.model_vision.insert(id_str.clone(), vision);
         }
 
         let mut efforts = Vec::new();
@@ -1045,6 +1055,45 @@ mod tests {
         let parsed_str = parse_models_response(&string_arr);
         assert_eq!(parsed_str.models, vec!["alpha", "beta"]);
         assert!(parsed_str.model_efforts.is_empty());
+    }
+
+    #[test]
+    fn parses_model_vision_capabilities_only_when_explicit_bool() {
+        let sample = json!({
+            "data": [
+                {
+                    "id": "coarena-vision",
+                    "capabilities": { "vision": true, "reasoning_efforts": ["low", "high"] }
+                },
+                {
+                    "id": "coarena-text-only",
+                    "capabilities": { "vision": false }
+                },
+                {
+                    "id": "top-level-vision",
+                    "vision": true
+                },
+                {
+                    "id": "top-level-text",
+                    "vision": false
+                },
+                {
+                    "id": "omitted-vision"
+                },
+                {
+                    "id": "null-vision",
+                    "capabilities": { "vision": null }
+                }
+            ]
+        });
+        let parsed = parse_models_response(&sample);
+        assert_eq!(parsed.model_vision.get("coarena-vision"), Some(&true));
+        assert_eq!(parsed.model_vision.get("coarena-text-only"), Some(&false));
+        assert_eq!(parsed.model_vision.get("top-level-vision"), Some(&true));
+        assert_eq!(parsed.model_vision.get("top-level-text"), Some(&false));
+        assert_eq!(parsed.model_vision.get("omitted-vision"), None);
+        assert_eq!(parsed.model_vision.get("null-vision"), None);
+        assert_eq!(parsed.model_vision.len(), 4);
     }
 
     #[test]

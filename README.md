@@ -20,7 +20,7 @@ Mark captures your active monitor or a selected screen region directly into RAM,
 - **Native Win32 Region Snip** — Dedicated `mark-snip` GDI thread renders dual bright/dimmed 32bpp DIBs (`MarkNativeSnipOverlay`) with `SnipGate`/`SnipGuard` serialization, bright-DIB cropping, zero-overdraw `subtract_rect` blits, multi-monitor negative-coordinate & mixed-DPI handling, and instant `Esc` / right-click cancellation.
 - **Stateless Vision Streaming** — Fused fixed-point box-area downscale to max width `1600`px, JPEG quality `85`, base64 strictly in RAM (zeroized on Clear). Shared pooled `reqwest` clients run on a single `current_thread` `tokio` worker thread with an `O(N)` UTF-8-safe `SseByteParser` (`1 MiB` line cap, EOF non-SSE JSON fallback, `64 KiB` error body cap).
 - **Native Markdown AST, Syntax Highlighting & Pretty Math** — Parses GFM Markdown into a structured AST (`pulldown-cmark` 0.13, no HTML renderer) with lazy-loaded `syntect` 5 (`base16-ocean.dark`) incremental highlighting, Copy buttons per code block, clickable validated links, and pure-Rust TeX-to-Unicode math (`Cambria Math` + centered stacked simple fractions).
-- **Multi-Provider & Reasoning Effort Control** — Presets for **Hexide**, **eide.pro**, **CoArena**, and **Custom** OpenAI-compatible endpoints, `/models` discovery with filterable dropdown, per-model `reasoning_effort` selection, opacity slider (`0.40..=0.95`), and collapsible 8-hotkey recorder.
+- **Multi-Provider & Reasoning Effort Control** — Presets for **Hexide**, **eide.pro**, **CoArena**, and **Custom** OpenAI-compatible endpoints, `/models` discovery with filterable dropdown, `(text only)` tags when `capabilities.vision` is explicitly `false`, remembered last model & `reasoning_effort` per provider, persisted window geometry, opacity slider (`0.40..=0.95`), and collapsible 9-hotkey recorder.
 - **Portable & Credential-Isolated** — Compiles into a single standalone `Mark.exe` (`opt-level = "s"`, fat LTO, stripped symbols, `panic = "abort"`). `settings.json` stays portable next to the executable while API keys live exclusively in Windows Credential Manager.
 
 ---
@@ -38,6 +38,7 @@ All hotkeys can be customized in **Settings** (validated for syntax, bare-key ru
 | `Ctrl+Alt+T` | Show / Hide system tray icon |
 | `Ctrl+Alt+Up` / `Down` | Scroll overlay content up / down (repeats while held) |
 | `Ctrl+Alt+X` | Cancel active snip or AI stream and clear output (zeroizes capture RAM) |
+| `Ctrl+Alt+C` | Copy last answer Markdown to clipboard (works in Stealth mode) |
 
 ---
 
@@ -72,7 +73,7 @@ cargo check --manifest-path C:\Mark\Cargo.toml
 # Lint check (expect 0 errors, 0 warnings)
 cargo clippy --manifest-path C:\Mark\Cargo.toml --all-targets -- -D warnings
 
-# Run unit tests (60 tests)
+# Run unit tests (67 tests)
 cargo test --manifest-path C:\Mark\Cargo.toml
 
 # Build optimized standalone release binary

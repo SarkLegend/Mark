@@ -26,8 +26,11 @@ use std::mem;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Instant;
-use windows::core::{w, PCWSTR};
+use windows::core::{w, BOOL, PCWSTR};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -35,17 +38,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_HOME, VK_LEFT, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_LWIN, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
-    GetWindowLongPtrW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassExW,
-    RegisterWindowMessageW, SetCursor, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SystemParametersInfoW, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE,
-    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED,
-    WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_SETCURSOR, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, IsIconic, KillTimer, LoadCursorW,
+    PostQuitMessage, RegisterClassExW, RegisterWindowMessageW, SetCursor, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW, TranslateMessage, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT,
+    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IDC_ARROW, IDC_HAND, IDC_IBEAM, MINMAXINFO, MSG,
+    SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED,
+    WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const WINDOW_CLASS: PCWSTR = w!("MarkOverlayWindow");
@@ -148,6 +151,65 @@ fn normalize_base_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_string()
 }
 
+fn rect_to_bounds(rc: RECT) -> Option<settings::WindowBounds> {
+    let w = rc.right - rc.left;
+    let h = rc.bottom - rc.top;
+    (w > 0 && h > 0).then_some(settings::WindowBounds {
+        x: rc.left,
+        y: rc.top,
+        width: w,
+        height: h,
+    })
+}
+
+unsafe extern "system" fn enum_work_area_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rc: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    let mut info = MONITORINFO {
+        cbSize: mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(hmon, &mut info).as_bool() {
+        if let Some(b) = rect_to_bounds(info.rcWork) {
+            let out = &mut *(data.0 as *mut Vec<settings::WindowBounds>);
+            out.push(b);
+        }
+    }
+    BOOL(1)
+}
+
+fn collect_work_areas(primary_work: RECT) -> Vec<settings::WindowBounds> {
+    let mut areas: Vec<settings::WindowBounds> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_work_area_proc),
+            LPARAM(&mut areas as *mut _ as isize),
+        );
+    }
+    if areas.is_empty() {
+        if let Some(b) = rect_to_bounds(primary_work) {
+            areas.push(b);
+        }
+    }
+    areas
+}
+
+fn current_window_bounds(hwnd: HWND) -> Option<settings::WindowBounds> {
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let mut rc = RECT::default();
+        GetWindowRect(hwnd, &mut rc).ok()?;
+        rect_to_bounds(rc)
+    }
+}
+
 fn spawn_models_sync_core(
     core: Arc<AppCore>,
     base_url: String,
@@ -171,6 +233,7 @@ fn spawn_models_sync_core(
                         base_url: norm_url,
                         models: Vec::new(),
                         model_efforts: HashMap::new(),
+                        model_vision: HashMap::new(),
                         hint,
                     }));
                 }
@@ -195,6 +258,7 @@ fn spawn_models_sync_core(
                     base_url: res_url,
                     models: info.models,
                     model_efforts: info.model_efforts,
+                    model_vision: info.model_vision,
                     hint: String::new(),
                 }));
             }
@@ -207,6 +271,7 @@ fn spawn_models_sync_core(
                     base_url: res_url,
                     models: Vec::new(),
                     model_efforts: HashMap::new(),
+                    model_vision: HashMap::new(),
                     hint,
                 }));
             }
@@ -272,7 +337,7 @@ impl WindowApp {
         self.dirty = false;
         let (pw, ph) = self.client_size();
         let settings = self.core.settings.lock().map(|s| s.clone()).unwrap_or_default();
-        let pool_models = self
+        let (pool_models, pool_vision) = self
             .core
             .model_pool
             .lock()
@@ -281,7 +346,7 @@ impl WindowApp {
                 p.provider == settings::normalize_provider(&settings.provider)
                     && p.base_url == normalize_base_url(&settings.base_url)
             })
-            .map(|p| p.models.clone())
+            .map(|p| (p.models.clone(), p.model_vision.clone()))
             .unwrap_or_default();
         let active_hk = self
             .core
@@ -298,6 +363,7 @@ impl WindowApp {
             &self.ui,
             &settings,
             &pool_models,
+            &pool_vision,
             &active_hk,
             self.form.as_ref(),
             &mut self.scroll,
@@ -313,6 +379,7 @@ impl WindowApp {
                 &self.ui,
                 &settings,
                 &pool_models,
+                &pool_vision,
                 &active_hk,
                 self.form.as_ref(),
                 &mut self.scroll,
@@ -520,6 +587,15 @@ impl WindowApp {
         }
     }
 
+    fn copy_last_answer(&mut self) {
+        if self.ui.last_markdown.trim().is_empty() {
+            return;
+        }
+        let ok = stealth::copy_text_to_clipboard(&self.ui.last_markdown).is_ok();
+        self.ui.copy_all_feedback = Some((ok, Instant::now()));
+        self.paint_now();
+    }
+
     fn switch_active_model(&mut self, new_model: String) {
         self.ui.header_models_open = false;
         let cur = self.core.settings.lock().map(|s| s.clone()).unwrap_or_default();
@@ -538,6 +614,12 @@ impl WindowApp {
         next.model = new_model.clone();
         next.reasoning_effort =
             settings::reconcile_effort_for_model(&new_model, &cur.reasoning_effort, &efforts);
+        settings::record_provider_profile(
+            &mut next.provider_profiles,
+            &next.provider,
+            &next.model,
+            &next.reasoning_effort,
+        );
         match settings::save_settings_disk(&next) {
             Ok(saved) => {
                 if let Ok(mut g) = self.core.settings.lock() {
@@ -584,6 +666,7 @@ impl WindowApp {
         if let Some(pool) = cached {
             form.synced_models = pool.models;
             form.synced_efforts = pool.model_efforts;
+            form.synced_vision = pool.model_vision;
             form.synced_pool_valid = true;
             let eff = settings::resolve_effort_options(
                 &provider,
@@ -632,7 +715,27 @@ impl WindowApp {
         let Some(f) = self.form.as_mut() else {
             return;
         };
-        let plan = settings::plan_provider_switch(provider_id, &f.base_url.text, &f.model.text);
+        let next_provider = settings::normalize_provider(provider_id);
+        if f.provider == next_provider {
+            self.paint_now();
+            return;
+        }
+        settings::record_provider_profile(
+            &mut f.draft_profiles,
+            &f.provider,
+            &f.model.text,
+            &f.selected_effort,
+        );
+        if f.provider == "custom" && !f.base_url.text.trim().is_empty() {
+            f.draft_custom_url = f.base_url.text.clone();
+        }
+        let switched = settings::plan_provider_switch_with_profiles(
+            &next_provider,
+            &f.base_url.text,
+            &f.model.text,
+            &f.draft_profiles,
+        );
+        let plan = switched.plan;
         self.core.sync_gen.fetch_add(1, Ordering::SeqCst);
         let (api_key, key_err) = match settings::get_api_key_for_provider(&plan.provider) {
             Ok(k) => (k, None),
@@ -643,7 +746,16 @@ impl WindowApp {
         f.api_key_dirty = false;
         f.key_read_error = key_err.clone();
         self.ui.key_read_failed_provider = key_err.map(|_| plan.provider.clone());
-        if let Some(url) = plan.base_url {
+        let mut eff_url = plan.effective_url;
+        let mut should_sync = plan.should_sync;
+        if plan.provider == "custom"
+            && plan.base_url.as_deref() == Some("")
+            && !f.draft_custom_url.trim().is_empty()
+        {
+            f.base_url.set_text(f.draft_custom_url.clone());
+            eff_url = f.draft_custom_url.trim().to_string();
+            should_sync = false;
+        } else if let Some(url) = plan.base_url {
             f.base_url.set_text(url);
         }
         if let Some(model) = plan.model {
@@ -656,19 +768,18 @@ impl WindowApp {
         f.dropdown_scroll = 0;
         f.synced_models.clear();
         f.synced_efforts.clear();
+        f.synced_vision.clear();
         f.effort_hint.clear();
-        f.syncing_models = plan.should_sync;
+        f.syncing_models = should_sync;
         let eff = settings::resolve_effort_options(
             &plan.provider,
             &plan.effective_model,
-            settings::DEFAULT_REASONING_EFFORT,
+            &switched.reasoning_effort,
             &HashMap::new(),
         );
         f.effort_options = eff.options;
         f.selected_effort = eff.selected;
         let key_arg = Self::form_api_key_arg(f);
-        let should_sync = plan.should_sync;
-        let eff_url = plan.effective_url;
         let prov = plan.provider;
         if should_sync {
             spawn_models_sync_core(
@@ -684,7 +795,7 @@ impl WindowApp {
     }
 
     fn save_settings(&mut self) {
-        let (next, api_key_opt, synced_ok, form_models, form_efforts, form_url) = {
+        let (mut next, api_key_opt, synced_ok, form_models, form_efforts, form_vision, form_url) = {
             let Some(f) = self.form.as_ref() else {
                 return;
             };
@@ -694,6 +805,7 @@ impl WindowApp {
                 f.synced_pool_valid,
                 f.synced_models.clone(),
                 f.synced_efforts.clone(),
+                f.synced_vision.clone(),
                 f.base_url.text.clone(),
             )
         };
@@ -717,6 +829,20 @@ impl WindowApp {
         }
 
         let old = self.core.settings.lock().map(|s| s.clone()).unwrap_or_default();
+        next.window = current_window_bounds(self.hwnd).or(old.window);
+        next.provider_profiles = old.provider_profiles.clone();
+        let (_, def_model) = settings::provider_defaults(&settings::normalize_provider(&next.provider));
+        let eff_model = if next.model.trim().is_empty() {
+            def_model
+        } else {
+            next.model.trim()
+        };
+        settings::record_provider_profile(
+            &mut next.provider_profiles,
+            &next.provider,
+            eff_model,
+            &next.reasoning_effort,
+        );
         let old_active = self
             .core
             .active_hotkeys
@@ -816,6 +942,7 @@ impl WindowApp {
                     base_url: saved_norm_url,
                     models: form_models,
                     model_efforts: form_efforts,
+                    model_vision: form_vision,
                 };
             }
         } else {
@@ -913,6 +1040,7 @@ impl WindowApp {
                                             base_url: res.base_url.clone(),
                                             models: res.models.clone(),
                                             model_efforts: res.model_efforts.clone(),
+                                            model_vision: res.model_vision.clone(),
                                         };
                                     } else {
                                         *pool = ModelPool::default();
@@ -934,6 +1062,7 @@ impl WindowApp {
                                         base_url: res.base_url.clone(),
                                         models: res.models.clone(),
                                         model_efforts: res.model_efforts.clone(),
+                                        model_vision: res.model_vision.clone(),
                                     };
                                 }
                             }
@@ -946,10 +1075,12 @@ impl WindowApp {
                                         f.synced_pool_valid = true;
                                         f.synced_models = res.models;
                                         f.synced_efforts = res.model_efforts;
+                                        f.synced_vision = res.model_vision;
                                         let switched = if let Some(picked) =
                                             settings::pick_model_from_pool(
                                                 &f.model.text,
                                                 &f.synced_models,
+                                                &f.synced_vision,
                                                 f.model_dirty,
                                             )
                                         {
@@ -991,6 +1122,7 @@ impl WindowApp {
                                         f.synced_pool_valid = false;
                                         f.synced_models.clear();
                                         f.synced_efforts.clear();
+                                        f.synced_vision.clear();
                                         if f.open_dropdown == Some(DropdownKind::SyncedModels) {
                                             f.open_dropdown = None;
                                         }
@@ -1056,6 +1188,7 @@ impl WindowApp {
                 let _ = self.tray.set_visible(next);
                 self.core.tray_visible.store(next, Ordering::SeqCst);
             }
+            ShortcutAction::CopyAll => self.copy_last_answer(),
         }
     }
 
@@ -1219,12 +1352,7 @@ impl WindowApp {
                 self.paint_now();
             }
             HitId::Retry => self.retry_last_capture(),
-            HitId::CopyAll => {
-                let ok = !self.ui.last_markdown.trim().is_empty()
-                    && stealth::copy_text_to_clipboard(&self.ui.last_markdown).is_ok();
-                self.ui.copy_all_feedback = Some((ok, Instant::now()));
-                self.paint_now();
-            }
+            HitId::CopyAll => self.copy_last_answer(),
             HitId::Clear => {
                 ai::cancel_active_stream(&self.core, true);
             }
@@ -2079,6 +2207,14 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            if let Some(bounds) = current_window_bounds(hwnd) {
+                if let Ok(mut s) = app.core.settings.lock() {
+                    if s.window != Some(bounds) {
+                        s.window = Some(bounds);
+                        let _ = settings::save_settings_disk(&s);
+                    }
+                }
+            }
             let _ = KillTimer(Some(hwnd), TIMER_ANIM);
             let _ = KillTimer(Some(hwnd), TIMER_CARET);
             let _ = KillTimer(Some(hwnd), TIMER_FEEDBACK);
@@ -2143,20 +2279,33 @@ pub fn run() {
             Some(&mut work as *mut _ as *mut std::ffi::c_void),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         );
-        let init_w = DEFAULT_W_DIP as i32;
-        let init_h = DEFAULT_H_DIP as i32;
-        let init_x = work.left + ((work.right - work.left - init_w) / 2).max(0);
-        let init_y = work.top + ((work.bottom - work.top - init_h) / 2).max(0);
+        let work_areas = collect_work_areas(work);
+        let saved_window = core.settings.lock().ok().and_then(|s| s.window);
+        let default_centered = |w_px: i32, h_px: i32| {
+            let x = work.left + ((work.right - work.left - w_px) / 2).max(0);
+            let y = work.top + ((work.bottom - work.top - h_px) / 2).max(0);
+            settings::WindowBounds {
+                x,
+                y,
+                width: w_px,
+                height: h_px,
+            }
+        };
+        let prelim = saved_window
+            .and_then(|b| {
+                settings::clamp_window_bounds(b, &work_areas, MIN_W_DIP as i32, MIN_H_DIP as i32)
+            })
+            .unwrap_or_else(|| default_centered(DEFAULT_W_DIP as i32, DEFAULT_H_DIP as i32));
 
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
             WINDOW_CLASS,
             w!("Mark"),
             WS_POPUP,
-            init_x,
-            init_y,
-            init_w,
-            init_h,
+            prelim.x,
+            prelim.y,
+            prelim.width,
+            prelim.height,
             None,
             None,
             Some(hinstance),
@@ -2169,11 +2318,24 @@ pub fn run() {
             if d > 0 { d as f32 } else { 96.0 }
         };
         let scale = dpi / 96.0;
-        let sw = (DEFAULT_W_DIP * scale).round() as i32;
-        let sh = (DEFAULT_H_DIP * scale).round() as i32;
-        let sx = work.left + ((work.right - work.left - sw) / 2).max(0);
-        let sy = work.top + ((work.bottom - work.top - sh) / 2).max(0);
-        let _ = SetWindowPos(hwnd, None, sx, sy, sw, sh, SWP_NOZORDER | SWP_NOACTIVATE);
+        let min_w_px = (MIN_W_DIP * scale).round() as i32;
+        let min_h_px = (MIN_H_DIP * scale).round() as i32;
+        let final_bounds = saved_window
+            .and_then(|b| settings::clamp_window_bounds(b, &work_areas, min_w_px, min_h_px))
+            .unwrap_or_else(|| {
+                let sw = (DEFAULT_W_DIP * scale).round() as i32;
+                let sh = (DEFAULT_H_DIP * scale).round() as i32;
+                default_centered(sw, sh)
+            });
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            final_bounds.x,
+            final_bounds.y,
+            final_bounds.width,
+            final_bounds.height,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
 
         core.set_hwnd(hwnd);
 

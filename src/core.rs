@@ -16,6 +16,7 @@ pub struct ModelPool {
     pub base_url: String,
     pub models: Vec<String>,
     pub model_efforts: HashMap<String, Vec<String>>,
+    pub model_vision: HashMap<String, bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,6 +33,7 @@ pub struct ModelsSyncResult {
     pub base_url: String,
     pub models: Vec<String>,
     pub model_efforts: HashMap<String, Vec<String>>,
+    pub model_vision: HashMap<String, bool>,
     pub hint: String,
 }
 

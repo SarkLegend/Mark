@@ -22,6 +22,7 @@ pub enum ShortcutAction {
     ScrollDown = 6,
     CancelClear = 7,
     ToggleTray = 8,
+    CopyAll = 10,
 }
 
 impl ShortcutAction {
@@ -35,6 +36,7 @@ impl ShortcutAction {
             6 => Some(Self::ScrollDown),
             7 => Some(Self::CancelClear),
             8 => Some(Self::ToggleTray),
+            10 => Some(Self::CopyAll),
             _ => None,
         }
     }
@@ -54,7 +56,7 @@ pub struct ParsedHotkey {
     pub vk: u32,
 }
 
-pub fn hotkey_entries(hotkeys: &HotkeyConfig) -> [(ShortcutAction, &'static str, &str); 8] {
+pub fn hotkey_entries(hotkeys: &HotkeyConfig) -> [(ShortcutAction, &'static str, &str); 9] {
     [
         (ShortcutAction::FullCapture, "Full Capture", &hotkeys.capture_full),
         (ShortcutAction::RegionSnip, "Region Snip", &hotkeys.capture_snip),
@@ -68,6 +70,7 @@ pub fn hotkey_entries(hotkeys: &HotkeyConfig) -> [(ShortcutAction, &'static str,
         (ShortcutAction::ScrollDown, "Scroll Down", &hotkeys.scroll_down),
         (ShortcutAction::CancelClear, "Cancel / Clear", &hotkeys.cancel_clear),
         (ShortcutAction::ToggleTray, "Show / Hide Tray", &hotkeys.toggle_tray),
+        (ShortcutAction::CopyAll, "Copy Last Answer", &hotkeys.copy_all),
     ]
 }
 
@@ -81,6 +84,7 @@ pub fn set_hotkey_field(hotkeys: &mut HotkeyConfig, action: ShortcutAction, valu
         ShortcutAction::ScrollDown => hotkeys.scroll_down = value,
         ShortcutAction::CancelClear => hotkeys.cancel_clear = value,
         ShortcutAction::ToggleTray => hotkeys.toggle_tray = value,
+        ShortcutAction::CopyAll => hotkeys.copy_all = value,
     }
 }
 
@@ -94,6 +98,7 @@ pub fn get_hotkey_field<'a>(hotkeys: &'a HotkeyConfig, key: &str) -> &'a str {
         "scrollDown" => &hotkeys.scroll_down,
         "cancelClear" => &hotkeys.cancel_clear,
         "toggleTray" => &hotkeys.toggle_tray,
+        "copyAll" => &hotkeys.copy_all,
         _ => "",
     }
 }
@@ -108,6 +113,7 @@ pub fn set_hotkey_by_key(hotkeys: &mut HotkeyConfig, key: &str, value: String) {
         "scrollDown" => hotkeys.scroll_down = value,
         "cancelClear" => hotkeys.cancel_clear = value,
         "toggleTray" => hotkeys.toggle_tray = value,
+        "copyAll" => hotkeys.copy_all = value,
         _ => {}
     }
 }
@@ -285,8 +291,8 @@ pub fn parse_hotkey(raw: &str, label: &str) -> Result<ParsedHotkey, String> {
 pub fn validate_hotkeys(
     hotkeys: &HotkeyConfig,
 ) -> Result<Vec<(ShortcutAction, &'static str, ParsedHotkey)>, String> {
-    let mut parsed = Vec::with_capacity(8);
-    let mut seen: HashMap<ParsedHotkey, &'static str> = HashMap::with_capacity(8);
+    let mut parsed = Vec::with_capacity(9);
+    let mut seen: HashMap<ParsedHotkey, &'static str> = HashMap::with_capacity(9);
     for (action, label, raw) in hotkey_entries(hotkeys) {
         let hk = parse_hotkey(raw, label)?;
         if let Some(prev) = seen.insert(hk, label) {
@@ -336,14 +342,14 @@ where
 {
     let mut active = hotkeys.clone();
     let mut errors = Vec::new();
-    let mut reserved = HashSet::with_capacity(8);
+    let mut reserved = HashSet::with_capacity(9);
     for (_, label, raw) in hotkey_entries(hotkeys) {
         if let Ok(hk) = parse_hotkey(raw, label) {
             reserved.insert(hk);
         }
     }
 
-    let mut seen: HashMap<ParsedHotkey, &'static str> = HashMap::with_capacity(8);
+    let mut seen: HashMap<ParsedHotkey, &'static str> = HashMap::with_capacity(9);
     for (action, label, raw) in hotkey_entries(hotkeys) {
         let hk = match parse_hotkey(raw, label) {
             Ok(hk) => hk,
@@ -394,7 +400,7 @@ mod win {
     };
 
     pub fn unregister_all(hwnd: HWND) {
-        for id in 1..=SNIP_ESCAPE_ID {
+        for id in 1..=ShortcutAction::CopyAll.id().max(SNIP_ESCAPE_ID) {
             unsafe {
                 let _ = UnregisterHotKey(Some(hwnd), id);
             }
@@ -488,12 +494,17 @@ mod tests {
 
     #[test]
     fn default_hotkeys_parse_cleanly() {
-        let cfg = HotkeyConfig::default();
+        let mut cfg = HotkeyConfig::default();
         let parsed = validate_hotkeys(&cfg).unwrap();
-        assert_eq!(parsed.len(), 8);
+        assert_eq!(parsed.len(), 9);
         assert!(ShortcutAction::ScrollUp.allows_repeat());
         assert!(ShortcutAction::ScrollDown.allows_repeat());
         assert!(!ShortcutAction::FullCapture.allows_repeat());
+        assert_eq!(ShortcutAction::from_id(10), Some(ShortcutAction::CopyAll));
+        assert!(!ShortcutAction::CopyAll.allows_repeat());
+        assert_eq!(get_hotkey_field(&cfg, "copyAll"), "Ctrl+Alt+C");
+        set_hotkey_by_key(&mut cfg, "copyAll", "Ctrl+Shift+C".into());
+        assert_eq!(get_hotkey_field(&cfg, "copyAll"), "Ctrl+Shift+C");
     }
 
     #[test]
