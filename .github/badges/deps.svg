@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="144" height="20" role="img" aria-label="WebView2 / Node: Zero">
+  <linearGradient id="s" x2="0" y2="100%">
+    <stop offset="0" stop-color="#bbb" stop-opacity=".1"/>
+    <stop offset="1" stop-opacity=".1"/>
+  </linearGradient>
+  <clipPath id="r"><rect width="144" height="20" rx="3" fill="#fff"/></clipPath>
+  <g clip-path="url(#r)">
+    <rect width="108" height="20" fill="#555"/>
+    <rect x="108" width="36" height="20" fill="#2ea44f"/>
+    <rect width="144" height="20" fill="url(#s)"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" text-rendering="geometricPrecision" font-size="110">
+    <text x="550" y="140" transform="scale(.1)" fill="#010101" fill-opacity=".3">WebView2 / Node</text>
+    <text x="550" y="130" transform="scale(.1)">WebView2 / Node</text>
+    <text x="1250" y="140" transform="scale(.1)" fill="#010101" fill-opacity=".3">Zero</text>
+    <text x="1250" y="130" transform="scale(.1)">Zero</text>
+  </g>
+</svg>

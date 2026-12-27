@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="136" height="20" role="img" aria-label="UI: Win32 + Direct2D">
+  <linearGradient id="s" x2="0" y2="100%">
+    <stop offset="0" stop-color="#bbb" stop-opacity=".1"/>
+    <stop offset="1" stop-opacity=".1"/>
+  </linearGradient>
+  <clipPath id="r"><rect width="136" height="20" rx="3" fill="#fff"/></clipPath>
+  <g clip-path="url(#r)">
+    <rect width="26" height="20" fill="#555"/>
+    <rect x="26" width="110" height="20" fill="#0078d6"/>
+    <rect width="136" height="20" fill="url(#s)"/>
+  </g>
+  <g fill="#fff" text-anchor="middle" font-family="Verdana,Geneva,DejaVu Sans,sans-serif" text-rendering="geometricPrecision" font-size="110">
+    <text x="140" y="140" transform="scale(.1)" fill="#010101" fill-opacity=".3">UI</text>
+    <text x="140" y="130" transform="scale(.1)">UI</text>
+    <text x="805" y="140" transform="scale(.1)" fill="#010101" fill-opacity=".3">Win32 + Direct2D</text>
+    <text x="805" y="130" transform="scale(.1)">Win32 + Direct2D</text>
+  </g>
+</svg>

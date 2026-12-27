@@ -2,12 +2,12 @@
 
 **Portable Windows stealth AI visual overlay built in pure native Win32 Rust with Direct2D and DirectWrite.**
 
-[![Rust 2021](https://img.shields.io/badge/Rust-2021-orange.svg)](https://www.rust-lang.org/)
-[![Win32 + Direct2D](https://img.shields.io/badge/UI-Win32%20%2B%20Direct2D-0078D6.svg)](#architecture)
-[![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6.svg)](#requirements)
-[![WebView2 / Node](https://img.shields.io/badge/WebView2%20%2F%20Node-Zero-2ea44f.svg)](#architecture)
-[![Portable Binary](https://img.shields.io/badge/Single%20Binary-3.14%20MiB-1f6feb.svg)](#quick-start)
-[![Version](https://img.shields.io/badge/Version-v0.4.0-blue.svg)](#quick-start)
+[![Rust 2021](.github/badges/rust.svg)](https://www.rust-lang.org/)
+[![Win32 + Direct2D](.github/badges/ui.svg)](#architecture)
+[![Platform](.github/badges/platform.svg)](#requirements)
+[![WebView2 / Node](.github/badges/deps.svg)](#architecture)
+[![Portable Binary](.github/badges/size.svg)](#quick-start)
+[![Version](.github/badges/version.svg)](https://github.com/SarkLegend/Mark/releases/tag/v0.4.0)
 
 Mark captures your active monitor, a selected screen region, or clipboard text directly into RAM, streams Markdown answers from an OpenAI-compatible vision API, supports follow-up Q&A and prompt presets, and renders inside a single-process always-on-top overlay excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`).
 
@@ -15,7 +15,7 @@ Mark captures your active monitor, a selected screen region, or clipboard text d
 
 ## Key Features
 
-- **Single-Process Native Win32 Overlay** — Zero Tauri, zero WebView2, zero Node/npm/JS. Renders with software Direct2D (`ID2D1DCRenderTarget`) + DirectWrite grayscale antialiasing, cached Markdown/code/input layouts, single-layout chip measurement, reused hit/field buffers, borrowed formats and brushes, reusable UTF-16 scratch buffers, and single-pass pre-draw scroll sync via `UpdateLayeredWindow(ULW_ALPHA)` in a 3.14 MiB binary (3,294,208 bytes, v0.4.0) and 1 process.
+- **Single-Process Native Win32 Overlay** — Zero Tauri, zero WebView2, zero Node/npm/JS. Renders with software Direct2D (`ID2D1DCRenderTarget`) + DirectWrite grayscale antialiasing, cached Markdown/code/input layouts, single-layout chip measurement, reused hit/field buffers, borrowed formats and brushes, reusable UTF-16 scratch buffers, and single-pass pre-draw scroll sync via `UpdateLayeredWindow(ULW_ALPHA)` in a 3.12 MiB GitHub Release binary (3,273,728 bytes, v0.4.0; local build 3,294,208 bytes) and 1 process.
 - **Win32 Stealth & Capture Exclusion** — Applies `WDA_EXCLUDEFROMCAPTURE` (`0x11`) before and after every `SW_SHOWNOACTIVATE` transition and on `WM_DPICHANGED`. Stealth sets `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT` and clears `WS_EX_APPWINDOW`; Interactive toggles only `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`.
 - **Hideable System Tray** — Native `Shell_NotifyIconW` notification-area icon (`Show / Hide`, `Toggle Stealth / Interactive`, `Hide Tray Icon`, `Quit`) with `TaskbarCreated` recovery. Toggle with `Ctrl+Alt+T` without unregistering global hotkeys.
 - **Native Win32 Region Snip** — Dedicated `mark-snip` GDI thread renders dual bright/dimmed 32bpp DIBs (`MarkNativeSnipOverlay`) with `SnipGate`/`SnipGuard` serialization, bright-DIB cropping, zero-overdraw `subtract_rect` blits, multi-monitor negative-coordinate & mixed-DPI handling, and instant `Esc` / right-click cancellation.
