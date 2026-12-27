@@ -1,6 +1,6 @@
 [package]
 name = "mark"
-version = "0.3.1"
+version = "0.3.2"
 description = "Portable Windows stealth AI overlay"
 authors = ["Mark"]
 edition = "2021"
@@ -16,13 +16,13 @@ embed-resource = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt"] }
-reqwest = { version = "0.12", default-features = false, features = ["default-tls", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
 xcap = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
 base64 = "0.22"
 keyring = { version = "3", features = ["windows-native"] }
 pulldown-cmark = { version = "0.13", default-features = false }
-syntect = { version = "5", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy"] }
+syntect = { version = "5", default-features = false, features = ["default-syntaxes", "regex-fancy"] }
 windows-numerics = "0.3"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
@@ -32,7 +32,6 @@ windows = { version = "0.62", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Security",
-    "Win32_System_Com",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

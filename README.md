@@ -6,7 +6,7 @@
 [![Win32 + Direct2D](https://img.shields.io/badge/UI-Win32%20%2B%20Direct2D-0078D6.svg)](#architecture)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6.svg)](#requirements)
 [![WebView2 / Node](https://img.shields.io/badge/WebView2%20%2F%20Node-Zero-2ea44f.svg)](#architecture)
-[![Portable Binary](https://img.shields.io/badge/Single%20Binary-~3.0%20MiB-1f6feb.svg)](#quick-start)
+[![Portable Binary](https://img.shields.io/badge/Single%20Binary-3.01%20MiB-1f6feb.svg)](#quick-start)
 
 Mark captures your active monitor or a selected screen region directly into RAM, streams a single-turn Markdown answer from an OpenAI-compatible vision API, and renders it inside a single-process always-on-top overlay excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`).
 
@@ -14,12 +14,12 @@ Mark captures your active monitor or a selected screen region directly into RAM,
 
 ## Key Features
 
-- **Single-Process Native Win32 Overlay** — Zero Tauri, zero WebView2, zero Node/npm/JS. Renders with software Direct2D (`ID2D1DCRenderTarget`) + DirectWrite grayscale antialiasing via `UpdateLayeredWindow(ULW_ALPHA)` in ~3.0 MiB binary, ~7.9 MB private working set (~27.6 MB total working set with shared Windows DLLs), and 1 process.
+- **Single-Process Native Win32 Overlay** — Zero Tauri, zero WebView2, zero Node/npm/JS. Renders with software Direct2D (`ID2D1DCRenderTarget`) + DirectWrite grayscale antialiasing, cached Markdown/code/input layouts, borrowed formats and brushes, reusable UTF-16 scratch buffers, and single-pass pre-draw scroll sync via `UpdateLayeredWindow(ULW_ALPHA)` in a 3.01 MiB binary (3,156,992 bytes), ~8.7 MiB idle private working set (~31.8 MiB total working set with shared Windows DLLs, ~15.2 MiB private commit, measured 3 s after launch), and 1 process.
 - **Win32 Stealth & Capture Exclusion** — Applies `WDA_EXCLUDEFROMCAPTURE` (`0x11`) before and after every `SW_SHOWNOACTIVATE` transition and on `WM_DPICHANGED`. Stealth sets `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT` and clears `WS_EX_APPWINDOW`; Interactive toggles only `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`.
 - **Hideable System Tray** — Native `Shell_NotifyIconW` notification-area icon (`Show / Hide`, `Toggle Stealth / Interactive`, `Hide Tray Icon`, `Quit`) with `TaskbarCreated` recovery. Toggle with `Ctrl+Alt+T` without unregistering global hotkeys.
 - **Native Win32 Region Snip** — Dedicated `mark-snip` GDI thread renders dual bright/dimmed 32bpp DIBs (`MarkNativeSnipOverlay`) with `SnipGate`/`SnipGuard` serialization, bright-DIB cropping, zero-overdraw `subtract_rect` blits, multi-monitor negative-coordinate & mixed-DPI handling, and instant `Esc` / right-click cancellation.
-- **Stateless Vision Streaming** — Fused fixed-point box-area downscale to max width `1600`px, JPEG quality `85`, base64 strictly in RAM (zeroized on Clear). Shared pooled `reqwest` clients run on a single `current_thread` `tokio` worker thread with an `O(N)` UTF-8-safe `SseByteParser` (`1 MiB` line cap, EOF non-SSE JSON fallback, `64 KiB` error body cap).
-- **Native Markdown AST, Syntax Highlighting & Pretty Math** — Parses GFM Markdown into a structured AST (`pulldown-cmark` 0.13, no HTML renderer) with lazy-loaded `syntect` 5 (`base16-ocean.dark`) incremental highlighting, Copy buttons per code block, clickable validated links, and pure-Rust TeX-to-Unicode math (`Cambria Math` + centered stacked simple fractions).
+- **Stateless Vision Streaming** — Fused fixed-point box-area downscale to max width `1600`px, JPEG quality `85`, `Arc<String>` base64 strictly in RAM (zeroized on Clear/replace). Direct `serde_json::to_writer` streaming JSON serialization avoids intermediate `Value` and data-URI copies (no `reqwest/json` feature), and shared pooled `reqwest` clients run on a single `current_thread` `tokio` worker thread with an `O(N)` UTF-8-safe shrinking `SseByteParser` (`1 MiB` line cap, shrinks after oversized split lines, EOF non-SSE JSON fallback, `64 KiB` error body cap).
+- **Native Markdown AST, Syntax Highlighting & Pretty Math** — Parses GFM Markdown into a structured AST (`pulldown-cmark` 0.13, no HTML renderer) with lazy-loaded `syntect` 5 using a built-in minimal `base16-ocean.dark` theme (drops `default-themes`), `Arc<[Vec<CodeSpan>]>` incremental highlight cache, Copy buttons per code block, clickable validated links, and pure-Rust TeX-to-Unicode math (`Cambria Math` + centered stacked simple fractions).
 - **Multi-Provider & Reasoning Effort Control** — Presets for **Hexide**, **eide.pro**, **CoArena**, and **Custom** OpenAI-compatible endpoints, `/models` discovery with filterable dropdown, `(text only)` tags when `capabilities.vision` is explicitly `false`, remembered last model & `reasoning_effort` per provider, persisted window geometry, opacity slider (`0.40..=0.95`), and collapsible 9-hotkey recorder.
 - **Portable & Credential-Isolated** — Compiles into a single standalone `Mark.exe` (`opt-level = "s"`, fat LTO, stripped symbols, `panic = "abort"`). `settings.json` stays portable next to the executable while API keys live exclusively in Windows Credential Manager.
 
@@ -73,7 +73,7 @@ cargo check --manifest-path C:\Mark\Cargo.toml
 # Lint check (expect 0 errors, 0 warnings)
 cargo clippy --manifest-path C:\Mark\Cargo.toml --all-targets -- -D warnings
 
-# Run unit tests (67 tests)
+# Run unit tests (70 tests)
 cargo test --manifest-path C:\Mark\Cargo.toml
 
 # Build optimized standalone release binary
@@ -100,10 +100,10 @@ C:\Mark
     ├── tray.rs        # Shell_NotifyIconW tray icon + popup menu + TaskbarCreated
     ├── snip.rs        # Native GDI region snip overlay (MarkNativeSnipOverlay)
     ├── capture.rs     # Multi-monitor capture, fused fixed-point box-area downscale
-    ├── ai.rs          # Pooled reqwest clients, O(N) SSE parser, /models discovery
-    ├── markdown.rs    # pulldown-cmark AST + lazy syntect + TeX-to-Unicode math
+    ├── ai.rs          # Pooled reqwest clients, direct JSON writer, shrinking SSE parser
+    ├── markdown.rs    # pulldown-cmark AST + built-in base16-ocean.dark + Arc highlight cache
     ├── ui_state.rs    # View state machine, TextFieldState, ScrollState, HitRegion
-    ├── render.rs      # Software Direct2D/DirectWrite + UpdateLayeredWindow renderer
+    ├── render.rs      # Software Direct2D/DirectWrite + cached layouts renderer
     └── settings.rs    # Portable atomic settings.json + Windows Credential Manager
 ```
 

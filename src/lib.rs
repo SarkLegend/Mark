@@ -346,7 +346,7 @@ impl WindowApp {
                 p.provider == settings::normalize_provider(&settings.provider)
                     && p.base_url == normalize_base_url(&settings.base_url)
             })
-            .map(|p| (p.models.clone(), p.model_vision.clone()))
+            .map(|p| (Arc::clone(&p.models), Arc::clone(&p.model_vision)))
             .unwrap_or_default();
         let active_hk = self
             .core
@@ -354,7 +354,6 @@ impl WindowApp {
             .lock()
             .map(|h| h.clone())
             .unwrap_or_else(|_| settings.hotkeys.clone());
-        let prev_off = self.scroll.offset_y;
         let _ = self.renderer.paint(
             self.hwnd,
             pw,
@@ -370,23 +369,6 @@ impl WindowApp {
             self.hover.as_ref(),
             self.caret_visible,
         );
-        if (self.scroll.offset_y - prev_off).abs() > 0.5 {
-            let _ = self.renderer.paint(
-                self.hwnd,
-                pw,
-                ph,
-                self.dpi,
-                &self.ui,
-                &settings,
-                &pool_models,
-                &pool_vision,
-                &active_hk,
-                self.form.as_ref(),
-                &mut self.scroll,
-                self.hover.as_ref(),
-                self.caret_visible,
-            );
-        }
         self.sync_timers();
     }
 
@@ -497,7 +479,7 @@ impl WindowApp {
     fn trigger_full_capture(&self) {
         let core = Arc::clone(&self.core);
         std::thread::spawn(move || match capture::capture_full_active_monitor_base64() {
-            Ok(b64) => ai::start_stateless_stream(core, b64),
+            Ok(b64) => ai::start_stateless_stream(core, Arc::new(b64)),
             Err(err) => core.post_event(UiEvent::Error(err)),
         });
     }
@@ -528,7 +510,12 @@ impl WindowApp {
     }
 
     fn retry_last_capture(&self) {
-        let maybe_b64 = self.core.last_capture.lock().ok().and_then(|g| g.clone());
+        let maybe_b64 = self
+            .core
+            .last_capture
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(Arc::clone));
         if let Some(b64) = maybe_b64 {
             let core = Arc::clone(&self.core);
             std::thread::spawn(move || ai::start_stateless_stream(core, b64));
@@ -608,7 +595,7 @@ impl WindowApp {
                 p.provider == settings::normalize_provider(&cur.provider)
                     && p.base_url == normalize_base_url(&cur.base_url)
             })
-            .map(|p| p.model_efforts.clone())
+            .map(|p| Arc::clone(&p.model_efforts))
             .unwrap_or_default();
         let mut next = cur.clone();
         next.model = new_model.clone();
@@ -664,9 +651,9 @@ impl WindowApp {
             .filter(|p| p.provider == provider && p.base_url == norm_url && !p.models.is_empty())
             .map(|p| p.clone());
         if let Some(pool) = cached {
-            form.synced_models = pool.models;
-            form.synced_efforts = pool.model_efforts;
-            form.synced_vision = pool.model_vision;
+            form.synced_models = pool.models.to_vec();
+            form.synced_efforts = (*pool.model_efforts).clone();
+            form.synced_vision = (*pool.model_vision).clone();
             form.synced_pool_valid = true;
             let eff = settings::resolve_effort_options(
                 &provider,
@@ -940,9 +927,9 @@ impl WindowApp {
                 *pool = ModelPool {
                     provider: saved_provider.clone(),
                     base_url: saved_norm_url,
-                    models: form_models,
-                    model_efforts: form_efforts,
-                    model_vision: form_vision,
+                    models: Arc::from(form_models),
+                    model_efforts: Arc::new(form_efforts),
+                    model_vision: Arc::new(form_vision),
                 };
             }
         } else {
@@ -1038,9 +1025,9 @@ impl WindowApp {
                                         *pool = ModelPool {
                                             provider: res.provider.clone(),
                                             base_url: res.base_url.clone(),
-                                            models: res.models.clone(),
-                                            model_efforts: res.model_efforts.clone(),
-                                            model_vision: res.model_vision.clone(),
+                                            models: Arc::from(res.models.as_slice()),
+                                            model_efforts: Arc::new(res.model_efforts.clone()),
+                                            model_vision: Arc::new(res.model_vision.clone()),
                                         };
                                     } else {
                                         *pool = ModelPool::default();
@@ -1060,9 +1047,9 @@ impl WindowApp {
                                     *pool = ModelPool {
                                         provider: res.provider.clone(),
                                         base_url: res.base_url.clone(),
-                                        models: res.models.clone(),
-                                        model_efforts: res.model_efforts.clone(),
-                                        model_vision: res.model_vision.clone(),
+                                        models: Arc::from(res.models.as_slice()),
+                                        model_efforts: Arc::new(res.model_efforts.clone()),
+                                        model_vision: Arc::new(res.model_vision.clone()),
                                     };
                                 }
                             }
@@ -2478,7 +2465,7 @@ mod tests {
     fn clear_capture_ram_zeroizes_and_empties_buffer() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let core = AppCore::new(rt.handle().clone(), settings::Settings::default(), false);
-        *core.last_capture.lock().unwrap() = Some("secret-base64-image".into());
+        *core.last_capture.lock().unwrap() = Some(Arc::new("secret-base64-image".into()));
         *core.last_markdown.lock().unwrap() = "partial answer".into();
         core.clear_capture_ram();
         assert!(core.last_capture.lock().unwrap().is_none());

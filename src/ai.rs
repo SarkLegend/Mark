@@ -1,6 +1,7 @@
-use crate::core::{AppCore, UiEvent};
+use crate::core::{zeroize_arc_string, AppCore, UiEvent};
 use crate::settings::{get_api_key_for_provider, provider_display_name, Settings};
-use serde_json::{json, Value};
+use serde::Serialize;
+use serde_json::Value;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -9,6 +10,7 @@ static MODELS_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new(
 static STREAM_CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
 const EMPTY_RESPONSE_ERR: &str = "Model returned an empty answer. It may not accept images, or it spent its whole budget on reasoning. Try another model or a lower Reasoning Effort.";
 pub(crate) const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+const SSE_BUF_SHRINK_CAP: usize = 16 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const LINE_OVERFLOW_ERR: &str = "Stream line exceeded 1 MiB safety limit";
 const RENDER_MIN: Duration = Duration::from_millis(40);
@@ -71,7 +73,7 @@ fn handle_sse_line_parts(
     }
     if let Some(after_data) = raw.strip_prefix(b"data:") {
         *saw_sse = true;
-        if !raw_fallback.is_empty() {
+        if raw_fallback.capacity() > 0 {
             raw_fallback.clear();
             raw_fallback.shrink_to_fit();
         }
@@ -133,6 +135,9 @@ impl SseByteParser {
                     &mut events,
                 );
                 self.buf.clear();
+                if self.buf.capacity() > SSE_BUF_SHRINK_CAP {
+                    self.buf.shrink_to_fit();
+                }
             }
             pos += rel + 1;
         }
@@ -290,9 +295,11 @@ pub fn prepare_stream_endpoint(settings: &Settings) -> Result<String, String> {
     Ok(format!("{valid_url}/chat/completions"))
 }
 
-pub fn start_stateless_stream(core: Arc<AppCore>, base64_jpeg: String) {
+pub fn start_stateless_stream(core: Arc<AppCore>, base64_jpeg: Arc<String>) {
     if let Ok(mut g) = core.last_capture.lock() {
-        *g = Some(base64_jpeg.clone());
+        if let Some(prev) = g.replace(Arc::clone(&base64_jpeg)) {
+            zeroize_arc_string(prev);
+        }
     }
     let my_gen = core.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if let Ok(mut guard) = core.active_stream.lock() {
@@ -378,40 +385,88 @@ pub fn start_stateless_stream(core: Arc<AppCore>, base64_jpeg: String) {
     }
 }
 
-pub fn build_chat_payload(settings: &Settings, base64_jpeg: &str) -> Value {
-    let mut payload = json!({
-        "model": settings.model.trim(),
-        "stream": true,
-        "messages": [
-            {
-                "role": "system",
-                "content": settings.system_prompt
-            },
-            {
-                "role": "user",
-                "content": [
-                    {
-                        "type": "text",
-                        "text": "Analyze this screenshot."
-                    },
-                    {
-                        "type": "image_url",
-                        "image_url": {
-                            "url": format!("data:image/jpeg;base64,{base64_jpeg}")
-                        }
-                    }
-                ]
-            }
-        ]
-    });
+struct DataUri<'a>(&'a str);
 
-    let effort = crate::settings::normalize_reasoning_effort(&settings.reasoning_effort);
-    if effort != crate::settings::DEFAULT_REASONING_EFFORT {
-        if let Some(obj) = payload.as_object_mut() {
-            obj.insert("reasoning_effort".into(), json!(effort));
-        }
+impl Serialize for DataUri<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("data:image/jpeg;base64,{}", self.0))
     }
-    payload
+}
+
+#[derive(Serialize)]
+struct ImageUrlRef<'a> {
+    url: DataUri<'a>,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum UserContentPart<'a> {
+    Text { text: &'a str },
+    ImageUrl { image_url: ImageUrlRef<'a> },
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ChatMessage<'a> {
+    System {
+        role: &'a str,
+        content: &'a str,
+    },
+    User {
+        role: &'a str,
+        content: [UserContentPart<'a>; 2],
+    },
+}
+
+#[derive(Serialize)]
+struct ChatRequest<'a> {
+    model: &'a str,
+    stream: bool,
+    messages: [ChatMessage<'a>; 2],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
+}
+
+pub fn serialize_chat_request_bytes(
+    settings: &Settings,
+    base64_jpeg: &str,
+) -> Result<Vec<u8>, String> {
+    let effort = crate::settings::normalize_reasoning_effort(&settings.reasoning_effort);
+    let req = ChatRequest {
+        model: settings.model.trim(),
+        stream: true,
+        messages: [
+            ChatMessage::System {
+                role: "system",
+                content: &settings.system_prompt,
+            },
+            ChatMessage::User {
+                role: "user",
+                content: [
+                    UserContentPart::Text {
+                        text: "Analyze this screenshot.",
+                    },
+                    UserContentPart::ImageUrl {
+                        image_url: ImageUrlRef {
+                            url: DataUri(base64_jpeg),
+                        },
+                    },
+                ],
+            },
+        ],
+        reasoning_effort: (effort != crate::settings::DEFAULT_REASONING_EFFORT)
+            .then_some(effort.as_str()),
+    };
+    let mut buf = Vec::with_capacity(base64_jpeg.len() + settings.system_prompt.len() + 256);
+    serde_json::to_writer(&mut buf, &req)
+        .map_err(|e| format!("failed to serialize chat request: {e}"))?;
+    Ok(buf)
+}
+
+#[cfg(test)]
+pub fn build_chat_payload(settings: &Settings, base64_jpeg: &str) -> Value {
+    let bytes = serialize_chat_request_bytes(settings, base64_jpeg).expect("serialize request");
+    serde_json::from_slice(&bytes).expect("valid request JSON")
 }
 
 pub fn format_http_error(
@@ -630,9 +685,11 @@ pub async fn fetch_provider_models(
         ));
     }
 
-    let val: Value = resp
-        .json()
+    let bytes = resp
+        .bytes()
         .await
+        .map_err(|e| format!("failed to read /models response: {e}"))?;
+    let val: Value = serde_json::from_slice(&bytes)
         .map_err(|e| format!("invalid JSON from /models: {e}"))?;
     Ok(parse_models_response(&val))
 }
@@ -718,18 +775,18 @@ async fn stream_request(
     endpoint_url: &str,
     settings: &Settings,
     api_key: &str,
-    base64_jpeg: String,
+    base64_jpeg: Arc<String>,
 ) -> Result<(), String> {
     let client = stream_http_client()?;
 
-    let payload = build_chat_payload(settings, &base64_jpeg);
+    let body_bytes = serialize_chat_request_bytes(settings, &base64_jpeg)?;
+    // Release this task's Arc handle before awaiting the network stream.
+    drop(base64_jpeg);
     let req = client
         .post(endpoint_url)
         .bearer_auth(api_key)
-        .json(&payload);
-    // Free request JSON and base64 image (~0.6-1.5 MiB) before awaiting the network stream.
-    drop(payload);
-    drop(base64_jpeg);
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body_bytes);
 
     let mut resp = req
         .send()
@@ -869,6 +926,7 @@ async fn stream_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn sse_parser_handles_split_utf8_and_partial_lines() {
@@ -1322,5 +1380,44 @@ mod tests {
         assert!(p.raw_fallback.is_empty());
         assert!(p.fallback_overflowed);
         assert!(p.finish().is_empty());
+    }
+
+    #[test]
+    fn sse_parser_shrinks_buf_after_large_split_line() {
+        let mut p = SseByteParser::default();
+        let pad = "a".repeat(64 * 1024);
+        let first = format!("data: {{\"choices\":[{{\"delta\":{{\"content\":\"{pad}");
+        let second = "\"}}]}\n";
+        assert!(p.push(first.as_bytes()).is_empty());
+        assert!(p.buf.capacity() > SSE_BUF_SHRINK_CAP);
+        let evs = p.push(second.as_bytes());
+        assert_eq!(evs, vec![SseEvent::Chunk(pad)]);
+        assert!(
+            p.buf.capacity() <= SSE_BUF_SHRINK_CAP,
+            "expected shrunk buf capacity <= {SSE_BUF_SHRINK_CAP}, got {}",
+            p.buf.capacity()
+        );
+        assert_eq!(p.raw_fallback.capacity(), 0);
+    }
+
+    #[test]
+    fn serialize_chat_request_bytes_emits_data_uri_and_effort() {
+        let s = Settings {
+            model: " m-vision ".into(),
+            reasoning_effort: "high".into(),
+            system_prompt: "sys".into(),
+            ..Settings::default()
+        };
+        let bytes = serialize_chat_request_bytes(&s, "YWJj").unwrap();
+        let val: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["model"], "m-vision");
+        assert_eq!(val["stream"], true);
+        assert_eq!(val["reasoning_effort"], "high");
+        assert_eq!(val["messages"][0]["role"], "system");
+        assert_eq!(val["messages"][0]["content"], "sys");
+        assert_eq!(
+            val["messages"][1]["content"][1]["image_url"]["url"],
+            "data:image/jpeg;base64,YWJj"
+        );
     }
 }

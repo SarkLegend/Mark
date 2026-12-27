@@ -1,26 +1,101 @@
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::OnceLock;
-use syntect::highlighting::{HighlightIterator, HighlightState, Highlighter, Theme, ThemeSet};
+use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
+use syntect::highlighting::{
+    Color, FontStyle, HighlightIterator, HighlightState, Highlighter, ScopeSelectors,
+    StyleModifier, Theme, ThemeItem, ThemeSettings,
+};
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
 
 static SYNTAX_SET: OnceLock<SyntaxSet> = OnceLock::new();
 static THEME: OnceLock<Theme> = OnceLock::new();
 
+const BASE16_OCEAN_DARK_RULES: &[(&str, [u8; 3], Option<FontStyle>)] = &[
+    ("variable.parameter.function", [0xC0, 0xC5, 0xCE], None),
+    ("comment, punctuation.definition.comment", [0x65, 0x73, 0x7E], None),
+    ("punctuation.definition.string, punctuation.definition.variable, punctuation.definition.parameters, punctuation.definition.array", [0xC0, 0xC5, 0xCE], None),
+    ("keyword.operator", [0xC0, 0xC5, 0xCE], None),
+    ("keyword", [0xB4, 0x8E, 0xAD], None),
+    ("variable, variable.other.dollar.only.js", [0xBF, 0x61, 0x6A], None),
+    ("entity.name.function, meta.require, support.function.any-method, variable.function", [0x8F, 0xA1, 0xB3], None),
+    ("support.class, entity.name.class, entity.name.type.class", [0xEB, 0xCB, 0x8B], None),
+    ("meta.class", [0xEF, 0xF1, 0xF5], None),
+    ("keyword.other.special-method", [0x8F, 0xA1, 0xB3], None),
+    ("storage", [0xB4, 0x8E, 0xAD], None),
+    ("support.function", [0x96, 0xB5, 0xB4], None),
+    ("string, constant.other.symbol, entity.other.inherited-class", [0xA3, 0xBE, 0x8C], None),
+    ("constant.numeric", [0xD0, 0x87, 0x70], None),
+    ("constant", [0xD0, 0x87, 0x70], None),
+    ("entity.name.tag", [0xBF, 0x61, 0x6A], None),
+    ("entity.other.attribute-name", [0xD0, 0x87, 0x70], None),
+    ("entity.other.attribute-name.id, punctuation.definition.entity", [0x8F, 0xA1, 0xB3], None),
+    ("meta.selector", [0xB4, 0x8E, 0xAD], None),
+    ("markup.heading punctuation.definition.heading, entity.name.section", [0x8F, 0xA1, 0xB3], Some(FontStyle::empty())),
+    ("keyword.other.unit", [0xD0, 0x87, 0x70], None),
+    ("markup.bold, punctuation.definition.bold", [0xEB, 0xCB, 0x8B], Some(FontStyle::BOLD)),
+    ("markup.italic, punctuation.definition.italic", [0xB4, 0x8E, 0xAD], Some(FontStyle::ITALIC)),
+    ("markup.raw.inline", [0xA3, 0xBE, 0x8C], None),
+    ("string.other.link", [0xBF, 0x61, 0x6A], None),
+    ("meta.link", [0xD0, 0x87, 0x70], None),
+    ("meta.image", [0xD0, 0x87, 0x70], None),
+    ("markup.list", [0xBF, 0x61, 0x6A], None),
+    ("markup.quote", [0xD0, 0x87, 0x70], None),
+    ("meta.separator", [0xC0, 0xC5, 0xCE], None),
+    ("markup.inserted", [0xA3, 0xBE, 0x8C], None),
+    ("markup.deleted", [0xBF, 0x61, 0x6A], None),
+    ("markup.changed", [0xB4, 0x8E, 0xAD], None),
+    ("markup.ignored", [0x4F, 0x5B, 0x66], None),
+    ("markup.untracked", [0x4F, 0x5B, 0x66], None),
+    ("constant.other.color", [0x96, 0xB5, 0xB4], None),
+    ("string.regexp", [0x96, 0xB5, 0xB4], None),
+    ("constant.character.escape", [0x96, 0xB5, 0xB4], None),
+    ("punctuation.section.embedded, variable.interpolation", [0xAB, 0x79, 0x67], None),
+    ("invalid.illegal", [0xBF, 0x61, 0x6A], None),
+];
+
+fn base16_ocean_dark_theme() -> Theme {
+    let scopes = BASE16_OCEAN_DARK_RULES
+        .iter()
+        .map(|&(sel, [r, g, b], font_style)| ThemeItem {
+            scope: ScopeSelectors::from_str(sel).expect("valid base16-ocean.dark selector"),
+            style: StyleModifier {
+                foreground: Some(Color { r, g, b, a: 0xFF }),
+                background: None,
+                font_style,
+            },
+        })
+        .collect();
+    Theme {
+        name: Some("Base16 Ocean Dark".into()),
+        author: None,
+        settings: ThemeSettings {
+            foreground: Some(Color {
+                r: 0xC0,
+                g: 0xC5,
+                b: 0xCE,
+                a: 0xFF,
+            }),
+            background: Some(Color {
+                r: 0x2B,
+                g: 0x30,
+                b: 0x3B,
+                a: 0xFF,
+            }),
+            ..ThemeSettings::default()
+        },
+        scopes,
+    }
+}
+
 fn syntax_set() -> &'static SyntaxSet {
     SYNTAX_SET.get_or_init(SyntaxSet::load_defaults_newlines)
 }
 
 fn theme() -> &'static Theme {
-    THEME.get_or_init(|| {
-        let mut defaults = ThemeSet::load_defaults();
-        defaults
-            .themes
-            .remove("base16-ocean.dark")
-            .unwrap_or_default()
-    })
+    THEME.get_or_init(base16_ocean_dark_theme)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -55,7 +130,7 @@ pub enum Block {
         idx: usize,
         lang: String,
         raw: String,
-        lines: Vec<Vec<CodeSpan>>,
+        lines: Arc<[Vec<CodeSpan>]>,
     },
     BlockQuote {
         blocks: Vec<Block>,
@@ -627,9 +702,11 @@ struct OpenBlockCache {
     highlight_state: HighlightState,
 }
 
+pub type HighlightedLines = Arc<[Vec<CodeSpan>]>;
+
 #[derive(Default)]
 pub struct HighlightCache {
-    entries: HashMap<String, HashMap<String, Vec<Vec<CodeSpan>>>>,
+    entries: HashMap<String, HashMap<String, HighlightedLines>>,
     open: Option<OpenBlockCache>,
     #[cfg(test)]
     hits: usize,
@@ -741,7 +818,7 @@ fn highlight_code_lines(
     block_idx: usize,
     cache: Option<&mut HighlightCache>,
     cacheable: bool,
-) -> Vec<Vec<CodeSpan>> {
+) -> Arc<[Vec<CodeSpan>]> {
     let token = lang.trim();
     if let Some(c) = cache {
         if let Some(cached) = c.entries.get(token).and_then(|m| m.get(code)) {
@@ -749,7 +826,7 @@ fn highlight_code_lines(
             {
                 c.hits += 1;
             }
-            return cached.clone();
+            return Arc::clone(cached);
         }
         if cacheable {
             let lines = match c.open.take() {
@@ -785,11 +862,12 @@ fn highlight_code_lines(
                     buf
                 }
             };
+            let shared: Arc<[Vec<CodeSpan>]> = Arc::from(lines);
             c.entries
                 .entry(token.to_string())
                 .or_default()
-                .insert(code.to_string(), lines.clone());
-            return lines;
+                .insert(code.to_string(), Arc::clone(&shared));
+            return shared;
         }
 
         let stable_end = code.rfind('\n').map_or(0, |i| i + 1);
@@ -841,7 +919,7 @@ fn highlight_code_lines(
 
         let open = c.open.as_ref().unwrap();
         if tail.is_empty() {
-            return open.stable_lines.clone();
+            return Arc::from(open.stable_lines.as_slice());
         }
         let mut tail_parse = open.parse_state.clone();
         let mut tail_highlight = open.highlight_state.clone();
@@ -851,7 +929,7 @@ fn highlight_code_lines(
         {
             c.lines_highlighted += _lines;
         }
-        return full;
+        return Arc::from(full);
     }
 
     let highlighter = Highlighter::new(theme());
@@ -859,7 +937,7 @@ fn highlight_code_lines(
     let mut highlight_state = HighlightState::new(&highlighter, ScopeStack::new());
     let mut lines = Vec::new();
     highlight_lines_into(&mut parse_state, &mut highlight_state, code, &mut lines);
-    lines
+    Arc::from(lines)
 }
 
 // --- pulldown-cmark -> MarkdownDoc AST ---
@@ -1459,5 +1537,51 @@ mod tests {
             "expected linear line highlighting (<=160), got {}",
             cache.lines_highlighted()
         );
+    }
+
+    #[test]
+    fn base16_ocean_dark_theme_highlights_tokens_and_cache_shares_arc() {
+        let near = |got: [f32; 4], rgb: [u8; 3]| {
+            (got[0] - rgb[0] as f32 / 255.0).abs() < 0.01
+                && (got[1] - rgb[1] as f32 / 255.0).abs() < 0.01
+                && (got[2] - rgb[2] as f32 / 255.0).abs() < 0.01
+        };
+        let md = "```rust\n// note\nfn demo() { let s = \"hi\"; let n = 42; }\n```\n";
+        let doc = parse_markdown(md);
+        let Block::CodeBlock { lines, .. } = &doc.blocks[0] else {
+            panic!("expected code block");
+        };
+        let find_span = |needle: &str| {
+            lines
+                .iter()
+                .flatten()
+                .find(|s| s.text == needle)
+                .unwrap_or_else(|| panic!("missing span {needle:?} in {lines:?}"))
+        };
+        assert!(near(find_span("//").color, [0x65, 0x73, 0x7E]));
+        assert!(near(find_span(" note").color, [0x65, 0x73, 0x7E]));
+        assert!(near(find_span("let").color, [0xB4, 0x8E, 0xAD]));
+        assert!(near(find_span("demo").color, [0x8F, 0xA1, 0xB3]));
+        assert!(near(find_span("hi").color, [0xA3, 0xBE, 0x8C]));
+        assert!(near(find_span("42").color, [0xD0, 0x87, 0x70]));
+
+        let md_style = "```markdown\n**bold** *ital*\n```\n";
+        let doc_style = parse_markdown(md_style);
+        let Block::CodeBlock { lines: mlines, .. } = &doc_style.blocks[0] else {
+            panic!("expected markdown code block");
+        };
+        let flat: Vec<_> = mlines.iter().flatten().collect();
+        assert!(flat.iter().any(|s| s.text.contains("bold") && s.bold));
+        assert!(flat.iter().any(|s| s.text.contains("ital") && s.italic));
+
+        let mut cache = HighlightCache::default();
+        let d1 = parse_markdown_with_cache(md, &mut cache);
+        let d2 = parse_markdown_with_cache(md, &mut cache);
+        let (Block::CodeBlock { lines: l1, .. }, Block::CodeBlock { lines: l2, .. }) =
+            (&d1.blocks[0], &d2.blocks[0])
+        else {
+            panic!("expected code blocks");
+        };
+        assert!(Arc::ptr_eq(l1, l2));
     }
 }

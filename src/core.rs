@@ -14,9 +14,9 @@ pub const WM_APP_EVENT: u32 = 0x8000 + 1;
 pub struct ModelPool {
     pub provider: String,
     pub base_url: String,
-    pub models: Vec<String>,
-    pub model_efforts: HashMap<String, Vec<String>>,
-    pub model_vision: HashMap<String, bool>,
+    pub models: Arc<[String]>,
+    pub model_efforts: Arc<HashMap<String, Vec<String>>>,
+    pub model_vision: Arc<HashMap<String, bool>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +67,7 @@ pub struct AppCore {
     pub model_pool: Mutex<ModelPool>,
     pub sync_gen: AtomicU64,
     pub has_api_key: AtomicBool,
-    pub last_capture: Mutex<Option<String>>,
+    pub last_capture: Mutex<Option<Arc<String>>>,
     pub last_markdown: Mutex<String>,
 }
 
@@ -128,13 +128,19 @@ impl AppCore {
     pub fn clear_capture_ram(&self) {
         if let Ok(mut cap) = self.last_capture.lock() {
             if let Some(buf) = cap.take() {
-                let mut bytes = buf.into_bytes();
-                bytes.fill(0);
-                std::hint::black_box(&bytes);
+                zeroize_arc_string(buf);
             }
         }
         if let Ok(mut md) = self.last_markdown.lock() {
             md.clear();
         }
+    }
+}
+
+pub fn zeroize_arc_string(buf: Arc<String>) {
+    if let Ok(s) = Arc::try_unwrap(buf) {
+        let mut bytes = s.into_bytes();
+        bytes.fill(0);
+        std::hint::black_box(&bytes);
     }
 }

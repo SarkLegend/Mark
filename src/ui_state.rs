@@ -284,11 +284,11 @@ impl TextFieldState {
         self.sel_anchor = None;
     }
 
-    pub fn display_text(&self) -> String {
+    pub fn display_text(&self) -> std::borrow::Cow<'_, str> {
         if self.masked {
-            "•".repeat(self.text.chars().count())
+            std::borrow::Cow::Owned("•".repeat(self.text.chars().count()))
         } else {
-            self.text.clone()
+            std::borrow::Cow::Borrowed(&self.text)
         }
     }
 

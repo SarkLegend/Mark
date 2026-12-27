@@ -191,22 +191,22 @@ pub fn selection_dirty_bounds(
 }
 
 pub fn write_bgra_pair_into(rgba: &[u8], bright: &mut [u8], dim: &mut [u8]) {
-    for ((src, b_dst), d_dst) in rgba
+    let bytes = rgba.len().min(bright.len()).min(dim.len()) & !3;
+    for ((src, b_dst), d_dst) in rgba[..bytes]
         .as_chunks::<4>()
         .0
         .iter()
-        .zip(bright.as_chunks_mut::<4>().0.iter_mut())
-        .zip(dim.as_chunks_mut::<4>().0.iter_mut())
+        .zip(bright[..bytes].as_chunks_mut::<4>().0.iter_mut())
+        .zip(dim[..bytes].as_chunks_mut::<4>().0.iter_mut())
     {
         let (r, g, b) = (src[0], src[1], src[2]);
-        b_dst[0] = b;
-        b_dst[1] = g;
-        b_dst[2] = r;
-        b_dst[3] = 255;
-        d_dst[0] = ((b as u16 * 135) >> 8) as u8;
-        d_dst[1] = ((g as u16 * 135) >> 8) as u8;
-        d_dst[2] = ((r as u16 * 135) >> 8) as u8;
-        d_dst[3] = 255;
+        *b_dst = [b, g, r, 255];
+        *d_dst = [
+            ((b as u16 * 135) >> 8) as u8,
+            ((g as u16 * 135) >> 8) as u8,
+            ((r as u16 * 135) >> 8) as u8,
+            255,
+        ];
     }
 }
 
@@ -1110,7 +1110,7 @@ mod win {
 
         if let Some(rgb) = maybe_rgb {
             let b64 = capture::encode_rgb_to_jpeg_base64(rgb)?;
-            ai::start_stateless_stream(Arc::clone(core), b64);
+            ai::start_stateless_stream(Arc::clone(core), Arc::new(b64));
         }
         Ok(())
     }
