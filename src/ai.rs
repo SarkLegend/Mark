@@ -507,7 +507,8 @@ pub fn parse_models_response(val: &Value) -> ProviderModelsInfo {
     let mut info = ProviderModelsInfo::default();
     let Some(items) = val
         .get("data")
-        .and_then(|d| d.as_array())
+        .and_then(Value::as_array)
+        .or_else(|| val.get("models").and_then(Value::as_array))
         .or_else(|| val.as_array())
     else {
         return info;
@@ -526,8 +527,9 @@ pub fn parse_models_response(val: &Value) -> ProviderModelsInfo {
 
     for item in items {
         let Some(id) = item
-            .get("id")
-            .and_then(|v| v.as_str())
+            .as_str()
+            .or_else(|| item.get("id").and_then(Value::as_str))
+            .or_else(|| item.get("name").and_then(Value::as_str))
             .map(str::trim)
             .filter(|s| !s.is_empty())
         else {
@@ -535,6 +537,10 @@ pub fn parse_models_response(val: &Value) -> ProviderModelsInfo {
         };
         let id_str = id.to_string();
         push_unique_str(&mut info.models, id_str.clone());
+
+        if item.is_string() {
+            continue;
+        }
 
         let mut efforts = Vec::new();
         let containers = [
@@ -626,23 +632,36 @@ pub fn format_models_sync_hint(
     model: &str,
     from_api: bool,
     quiet: bool,
-    failed: bool,
+    error: Option<&str>,
 ) -> String {
-    if failed {
+    if let Some(err) = error {
+        if quiet {
+            return String::new();
+        }
+        let collapsed = err.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            return "Could not reach /models — using built-in effort options".into();
+        }
+        let short = if collapsed.chars().count() > 76 {
+            let prefix: String = collapsed.chars().take(75).collect();
+            format!("{prefix}…")
+        } else {
+            collapsed
+        };
+        format!("Sync failed: {short}")
+    } else if model_count == 0 {
         if quiet {
             String::new()
         } else {
-            "Could not reach /models — using built-in effort options".into()
+            "No models returned by /models".into()
         }
     } else if from_api {
         format!(
-            "Synced {model_count} models · API efforts loaded for {}",
+            "Synced {model_count} models · API efforts for {}",
             model.trim()
         )
-    } else if !quiet {
-        format!("Synced {model_count} models · Using built-in effort options")
     } else {
-        String::new()
+        format!("Synced {model_count} models · Built-in effort options")
     }
 }
 
@@ -970,20 +989,62 @@ mod tests {
 
     #[test]
     fn formats_models_sync_hints_for_all_states() {
-        assert_eq!(format_models_sync_hint(3, "m", false, true, true), "");
+        assert_eq!(format_models_sync_hint(3, "m", false, true, Some("HTTP 401")), "");
         assert_eq!(
-            format_models_sync_hint(0, "m", false, false, true),
+            format_models_sync_hint(0, "m", false, false, Some("   ")),
             "Could not reach /models — using built-in effort options"
         );
+        let long_err = format!("HTTP 502: {}", "x".repeat(90));
+        let formatted = format_models_sync_hint(0, "m", false, false, Some(&long_err));
+        assert!(formatted.starts_with("Sync failed: HTTP 502: "));
+        assert!(formatted.ends_with('…'));
+        assert_eq!(formatted.strip_prefix("Sync failed: ").unwrap().chars().count(), 76);
+
+        assert_eq!(format_models_sync_hint(0, "m", false, true, None), "");
         assert_eq!(
-            format_models_sync_hint(5, " deepseek-v4.1 ", true, true, false),
-            "Synced 5 models · API efforts loaded for deepseek-v4.1"
+            format_models_sync_hint(0, "m", false, false, None),
+            "No models returned by /models"
         );
         assert_eq!(
-            format_models_sync_hint(5, "m", false, false, false),
-            "Synced 5 models · Using built-in effort options"
+            format_models_sync_hint(5, " deepseek-v4.1 ", true, true, None),
+            "Synced 5 models · API efforts for deepseek-v4.1"
         );
-        assert_eq!(format_models_sync_hint(5, "m", false, true, false), "");
+        assert_eq!(
+            format_models_sync_hint(5, "m", false, false, None),
+            "Synced 5 models · Built-in effort options"
+        );
+        assert_eq!(
+            format_models_sync_hint(5, "m", false, true, None),
+            "Synced 5 models · Built-in effort options"
+        );
+    }
+
+    #[test]
+    fn parses_models_array_name_and_string_entries() {
+        let wrapped_models = json!({
+            "models": [
+                {
+                    "id": "gpt-6-1-sol",
+                    "capabilities": {
+                        "efforts": ["low", "medium", "high", "xhigh"]
+                    }
+                },
+                {
+                    "name": "  named-model  "
+                }
+            ]
+        });
+        let parsed = parse_models_response(&wrapped_models);
+        assert_eq!(parsed.models, vec!["gpt-6-1-sol", "named-model"]);
+        assert_eq!(
+            parsed.model_efforts.get("gpt-6-1-sol"),
+            Some(&vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()])
+        );
+
+        let string_arr = json!(["alpha", "  ", "beta", "alpha"]);
+        let parsed_str = parse_models_response(&string_arr);
+        assert_eq!(parsed_str.models, vec!["alpha", "beta"]);
+        assert!(parsed_str.model_efforts.is_empty());
     }
 
     #[test]

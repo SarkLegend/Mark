@@ -10,13 +10,28 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 pub const WM_APP_EVENT: u32 = 0x8000 + 1;
 
-#[derive(Debug, Clone)]
-pub struct ModelsSyncResult {
-    pub stale: bool,
+#[derive(Debug, Clone, Default)]
+pub struct ModelPool {
+    pub provider: String,
+    pub base_url: String,
     pub models: Vec<String>,
     pub model_efforts: HashMap<String, Vec<String>>,
-    pub effort_options: Vec<crate::settings::EffortOption>,
-    pub selected_effort: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncOrigin {
+    Active,
+    Form,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelsSyncResult {
+    pub origin: SyncOrigin,
+    pub ok: bool,
+    pub provider: String,
+    pub base_url: String,
+    pub models: Vec<String>,
+    pub model_efforts: HashMap<String, Vec<String>>,
     pub hint: String,
 }
 
@@ -47,7 +62,7 @@ pub struct AppCore {
     pub snip_escape_registered: AtomicBool,
     pub shortcuts_suspended: AtomicBool,
     pub tray_visible: AtomicBool,
-    pub discovered_efforts: Mutex<HashMap<String, Vec<String>>>,
+    pub model_pool: Mutex<ModelPool>,
     pub sync_gen: AtomicU64,
     pub has_api_key: AtomicBool,
     pub last_capture: Mutex<Option<String>>,
@@ -73,7 +88,7 @@ impl AppCore {
             snip_escape_registered: AtomicBool::new(false),
             shortcuts_suspended: AtomicBool::new(false),
             tray_visible: AtomicBool::new(true),
-            discovered_efforts: Mutex::new(HashMap::new()),
+            model_pool: Mutex::new(ModelPool::default()),
             sync_gen: AtomicU64::new(0),
             has_api_key: AtomicBool::new(initial_has_key),
             last_capture: Mutex::new(None),

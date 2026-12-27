@@ -12,13 +12,14 @@ pub mod ui_state;
 
 pub use stealth::{acquire_single_instance, SingleInstanceGuard};
 
-use crate::core::{AppCore, ModelsSyncResult, UiEvent, WM_APP_EVENT};
+use crate::core::{AppCore, ModelPool, ModelsSyncResult, SyncOrigin, UiEvent, WM_APP_EVENT};
 use crate::hotkeys::{set_hotkey_by_key, ShortcutAction};
 use crate::render::{Renderer, HEADER_H};
 use crate::settings::HotkeyConfig;
 use crate::tray::{TrayIcon, IDM_HIDE_TRAY, IDM_QUIT, IDM_SHOW_HIDE, IDM_TOGGLE_MODE, WM_APP_TRAY};
 use crate::ui_state::{
-    DropdownKind, FocusTarget, HitId, ScrollState, SettingsFormState, UiState, ViewKind,
+    filter_model_pool, DropdownKind, FocusTarget, HitId, ScrollState, SettingsFormState, UiState,
+    ViewKind, MAX_DROPDOWN_VISIBLE,
 };
 use std::collections::HashMap;
 use std::mem;
@@ -143,6 +144,76 @@ pub fn validate_provider_settings(provider: &str, base_url: &str, model: &str) -
     Ok(())
 }
 
+fn normalize_base_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_string()
+}
+
+fn spawn_models_sync_core(
+    core: Arc<AppCore>,
+    base_url: String,
+    provider: String,
+    quiet: bool,
+    api_key: Option<String>,
+    origin: SyncOrigin,
+) {
+    let rt = core.runtime.clone();
+    let my_gen = core.sync_gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let norm_url = normalize_base_url(&base_url);
+    rt.spawn(async move {
+        let valid_url = match validate_sync_base_url(&base_url, quiet) {
+            Ok(u) => u.to_string(),
+            Err(hint) => {
+                if core.sync_gen.load(Ordering::SeqCst) == my_gen {
+                    core.post_event(UiEvent::ModelsSynced(ModelsSyncResult {
+                        origin,
+                        ok: false,
+                        provider,
+                        base_url: norm_url,
+                        models: Vec::new(),
+                        model_efforts: HashMap::new(),
+                        hint,
+                    }));
+                }
+                return;
+            }
+        };
+        let key = match api_key {
+            Some(k) => k,
+            None => settings::get_api_key_for_provider(&provider).unwrap_or_default(),
+        };
+        let res = ai::fetch_provider_models(&valid_url, &key).await;
+        if core.sync_gen.load(Ordering::SeqCst) != my_gen {
+            return;
+        }
+        let res_url = normalize_base_url(&valid_url);
+        match res {
+            Ok(info) => {
+                core.post_event(UiEvent::ModelsSynced(ModelsSyncResult {
+                    origin,
+                    ok: true,
+                    provider,
+                    base_url: res_url,
+                    models: info.models,
+                    model_efforts: info.model_efforts,
+                    hint: String::new(),
+                }));
+            }
+            Err(err) => {
+                let hint = ai::format_models_sync_hint(0, "", false, quiet, Some(&err));
+                core.post_event(UiEvent::ModelsSynced(ModelsSyncResult {
+                    origin,
+                    ok: false,
+                    provider,
+                    base_url: res_url,
+                    models: Vec::new(),
+                    model_efforts: HashMap::new(),
+                    hint,
+                }));
+            }
+        }
+    });
+}
+
 pub fn open_external_url(url: &str) -> Result<(), String> {
     let valid = validate_external_url(url)?;
     #[cfg(target_os = "windows")]
@@ -201,6 +272,17 @@ impl WindowApp {
         self.dirty = false;
         let (pw, ph) = self.client_size();
         let settings = self.core.settings.lock().map(|s| s.clone()).unwrap_or_default();
+        let pool_models = self
+            .core
+            .model_pool
+            .lock()
+            .ok()
+            .filter(|p| {
+                p.provider == settings::normalize_provider(&settings.provider)
+                    && p.base_url == normalize_base_url(&settings.base_url)
+            })
+            .map(|p| p.models.clone())
+            .unwrap_or_default();
         let active_hk = self
             .core
             .active_hotkeys
@@ -215,6 +297,7 @@ impl WindowApp {
             self.dpi,
             &self.ui,
             &settings,
+            &pool_models,
             &active_hk,
             self.form.as_ref(),
             &mut self.scroll,
@@ -229,6 +312,7 @@ impl WindowApp {
                 self.dpi,
                 &self.ui,
                 &settings,
+                &pool_models,
                 &active_hk,
                 self.form.as_ref(),
                 &mut self.scroll,
@@ -331,6 +415,7 @@ impl WindowApp {
                 let _ = stealth::focus_window(self.hwnd);
             } else {
                 self.set_shortcuts_suspended(false);
+                self.ui.header_models_open = false;
                 if let Some(f) = self.form.as_mut() {
                     f.focused = None;
                     f.open_dropdown = None;
@@ -383,7 +468,91 @@ impl WindowApp {
         }
     }
 
+    fn form_api_key_arg(f: &SettingsFormState) -> Option<String> {
+        if f.key_read_error.is_some() && !f.api_key_dirty {
+            None
+        } else {
+            Some(f.api_key.text.trim().to_string())
+        }
+    }
+
+    fn sync_form_models(&mut self, quiet: bool) {
+        let Some(f) = self.form.as_mut() else {
+            return;
+        };
+        f.syncing_models = true;
+        f.sync_pending_on_blur = false;
+        let url = f.base_url.text.clone();
+        let prov = f.provider.clone();
+        let key = Self::form_api_key_arg(f);
+        spawn_models_sync_core(Arc::clone(&self.core), url, prov, quiet, key, SyncOrigin::Form);
+    }
+
+    fn refresh_form_efforts(&mut self, reconcile_for_switch: bool, quiet: bool) {
+        let Some(f) = self.form.as_mut() else {
+            return;
+        };
+        let pref = if reconcile_for_switch {
+            settings::reconcile_effort_for_model(
+                &f.model.text,
+                &f.selected_effort,
+                &f.synced_efforts,
+            )
+        } else {
+            f.selected_effort.clone()
+        };
+        let resolved = settings::resolve_effort_options(
+            &f.provider,
+            &f.model.text,
+            &pref,
+            &f.synced_efforts,
+        );
+        f.effort_options = resolved.options;
+        f.selected_effort = resolved.selected;
+        if f.synced_pool_valid {
+            f.effort_hint = ai::format_models_sync_hint(
+                f.synced_models.len(),
+                &f.model.text,
+                resolved.from_api,
+                quiet,
+                None,
+            );
+        }
+    }
+
+    fn switch_active_model(&mut self, new_model: String) {
+        self.ui.header_models_open = false;
+        let cur = self.core.settings.lock().map(|s| s.clone()).unwrap_or_default();
+        let efforts = self
+            .core
+            .model_pool
+            .lock()
+            .ok()
+            .filter(|p| {
+                p.provider == settings::normalize_provider(&cur.provider)
+                    && p.base_url == normalize_base_url(&cur.base_url)
+            })
+            .map(|p| p.model_efforts.clone())
+            .unwrap_or_default();
+        let mut next = cur.clone();
+        next.model = new_model.clone();
+        next.reasoning_effort =
+            settings::reconcile_effort_for_model(&new_model, &cur.reasoning_effort, &efforts);
+        match settings::save_settings_disk(&next) {
+            Ok(saved) => {
+                if let Ok(mut g) = self.core.settings.lock() {
+                    *g = saved;
+                }
+            }
+            Err(err) => {
+                self.ui.error = Some(err);
+            }
+        }
+        self.paint_now();
+    }
+
     fn open_settings(&mut self) {
+        self.ui.header_models_open = false;
         let s = self.core.settings.lock().map(|s| s.clone()).unwrap_or_default();
         let active_hk = self
             .core
@@ -393,9 +562,6 @@ impl WindowApp {
             .unwrap_or_else(|_| s.hotkeys.clone());
         let provider = settings::normalize_provider(&s.provider);
         self.core.sync_gen.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut g) = self.core.discovered_efforts.lock() {
-            g.clear();
-        }
         let (api_key, key_err) = match settings::get_api_key_for_provider(&provider) {
             Ok(k) => (k, None),
             Err(e) => (String::new(), Some(e)),
@@ -407,14 +573,44 @@ impl WindowApp {
         } else {
             self.ui.key_read_failed_provider = None;
         }
+        let norm_url = normalize_base_url(&s.base_url);
+        let cached = self
+            .core
+            .model_pool
+            .lock()
+            .ok()
+            .filter(|p| p.provider == provider && p.base_url == norm_url && !p.models.is_empty())
+            .map(|p| p.clone());
+        if let Some(pool) = cached {
+            form.synced_models = pool.models;
+            form.synced_efforts = pool.model_efforts;
+            form.synced_pool_valid = true;
+            let eff = settings::resolve_effort_options(
+                &provider,
+                &form.model.text,
+                &form.selected_effort,
+                &form.synced_efforts,
+            );
+            form.effort_options = eff.options;
+            form.selected_effort = eff.selected;
+            form.effort_hint = ai::format_models_sync_hint(
+                form.synced_models.len(),
+                &form.model.text,
+                eff.from_api,
+                true,
+                None,
+            );
+        }
         if !s.base_url.trim().is_empty() {
-            self.spawn_models_sync(
+            form.syncing_models = true;
+            let key_arg = Self::form_api_key_arg(&form);
+            spawn_models_sync_core(
+                Arc::clone(&self.core),
                 s.base_url.clone(),
                 provider,
-                s.model.clone(),
-                s.reasoning_effort.clone(),
                 true,
-                (!api_key.trim().is_empty()).then_some(api_key),
+                key_arg,
+                SyncOrigin::Form,
             );
         }
         self.form = Some(form);
@@ -432,113 +628,18 @@ impl WindowApp {
         self.paint_now();
     }
 
-    fn spawn_models_sync(
-        &self,
-        base_url: String,
-        provider: String,
-        model: String,
-        preferred_effort: String,
-        quiet: bool,
-        api_key: Option<String>,
-    ) {
-        let rt = self.core.runtime.clone();
-        let core = Arc::clone(&self.core);
-        let my_gen = core.sync_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        rt.spawn(async move {
-            let valid_url = match validate_sync_base_url(&base_url, quiet) {
-                Ok(u) => u.to_string(),
-                Err(hint) => {
-                    if core.sync_gen.load(Ordering::SeqCst) == my_gen {
-                        if let Ok(mut g) = core.discovered_efforts.lock() {
-                            g.clear();
-                        }
-                        let eff = settings::resolve_effort_options(
-                            &provider,
-                            &model,
-                            &preferred_effort,
-                            &HashMap::new(),
-                        );
-                        core.post_event(UiEvent::ModelsSynced(ModelsSyncResult {
-                            stale: false,
-                            models: Vec::new(),
-                            model_efforts: HashMap::new(),
-                            effort_options: eff.options,
-                            selected_effort: eff.selected,
-                            hint,
-                        }));
-                    }
-                    return;
-                }
-            };
-            let key = match api_key {
-                Some(k) if !k.trim().is_empty() => k,
-                _ => settings::get_api_key_for_provider(&provider).unwrap_or_default(),
-            };
-            let res = ai::fetch_provider_models(&valid_url, &key).await;
-            if core.sync_gen.load(Ordering::SeqCst) != my_gen {
-                return;
-            }
-            match res {
-                Ok(info) => {
-                    let eff = settings::resolve_effort_options(
-                        &provider,
-                        &model,
-                        &preferred_effort,
-                        &info.model_efforts,
-                    );
-                    let hint = ai::format_models_sync_hint(
-                        info.models.len(),
-                        &model,
-                        eff.from_api,
-                        quiet,
-                        false,
-                    );
-                    if let Ok(mut g) = core.discovered_efforts.lock() {
-                        *g = info.model_efforts.clone();
-                    }
-                    core.post_event(UiEvent::ModelsSynced(ModelsSyncResult {
-                        stale: false,
-                        models: info.models,
-                        model_efforts: info.model_efforts,
-                        effort_options: eff.options,
-                        selected_effort: eff.selected,
-                        hint,
-                    }));
-                }
-                Err(_) => {
-                    let eff = match core.discovered_efforts.lock() {
-                        Ok(g) => settings::resolve_effort_options(&provider, &model, &preferred_effort, &g),
-                        Err(_) => settings::resolve_effort_options(&provider, &model, &preferred_effort, &HashMap::new()),
-                    };
-                    let hint = ai::format_models_sync_hint(0, &model, false, quiet, true);
-                    core.post_event(UiEvent::ModelsSynced(ModelsSyncResult {
-                        stale: false,
-                        models: Vec::new(),
-                        model_efforts: HashMap::new(),
-                        effort_options: eff.options,
-                        selected_effort: eff.selected,
-                        hint,
-                    }));
-                }
-            }
-        });
-    }
-
     fn select_provider(&mut self, provider_id: &str) {
         let Some(f) = self.form.as_mut() else {
             return;
         };
         let plan = settings::plan_provider_switch(provider_id, &f.base_url.text, &f.model.text);
         self.core.sync_gen.fetch_add(1, Ordering::SeqCst);
-        if let Ok(mut g) = self.core.discovered_efforts.lock() {
-            g.clear();
-        }
         let (api_key, key_err) = match settings::get_api_key_for_provider(&plan.provider) {
             Ok(k) => (k, None),
             Err(e) => (String::new(), Some(e)),
         };
         f.provider = plan.provider.clone();
-        f.api_key.set_text(api_key.clone());
+        f.api_key.set_text(api_key);
         f.api_key_dirty = false;
         f.key_read_error = key_err.clone();
         self.ui.key_read_failed_provider = key_err.map(|_| plan.provider.clone());
@@ -548,8 +649,15 @@ impl WindowApp {
         if let Some(model) = plan.model {
             f.model.set_text(model);
         }
+        f.model_dirty = false;
+        f.model_filter_active = false;
+        f.sync_pending_on_blur = false;
+        f.synced_pool_valid = false;
+        f.dropdown_scroll = 0;
         f.synced_models.clear();
+        f.synced_efforts.clear();
         f.effort_hint.clear();
+        f.syncing_models = plan.should_sync;
         let eff = settings::resolve_effort_options(
             &plan.provider,
             &plan.effective_model,
@@ -558,29 +666,36 @@ impl WindowApp {
         );
         f.effort_options = eff.options;
         f.selected_effort = eff.selected;
+        let key_arg = Self::form_api_key_arg(f);
         let should_sync = plan.should_sync;
         let eff_url = plan.effective_url;
-        let eff_model = plan.effective_model;
         let prov = plan.provider;
         if should_sync {
-            self.spawn_models_sync(
+            spawn_models_sync_core(
+                Arc::clone(&self.core),
                 eff_url,
                 prov,
-                eff_model,
-                settings::DEFAULT_REASONING_EFFORT.into(),
                 true,
-                (!api_key.trim().is_empty()).then_some(api_key),
+                key_arg,
+                SyncOrigin::Form,
             );
         }
         self.paint_now();
     }
 
     fn save_settings(&mut self) {
-        let (next, api_key_opt) = {
+        let (next, api_key_opt, synced_ok, form_models, form_efforts, form_url) = {
             let Some(f) = self.form.as_ref() else {
                 return;
             };
-            (f.to_settings(), f.api_key_dirty.then(|| f.api_key.text.clone()))
+            (
+                f.to_settings(),
+                f.api_key_dirty.then(|| f.api_key.text.clone()),
+                f.synced_pool_valid,
+                f.synced_models.clone(),
+                f.synced_efforts.clone(),
+                f.base_url.text.clone(),
+            )
         };
 
         if let Err(err) = validate_provider_settings(&next.provider, &next.base_url, &next.model) {
@@ -686,10 +801,44 @@ impl WindowApp {
         self.core.has_api_key.store(has_key, Ordering::SeqCst);
         self.ui.has_api_key = has_key;
 
+        let deleted_key = matches!(key_action, settings::ApiKeyAction::Delete);
+        let saved_provider = saved.provider.clone();
+        let saved_url = saved.base_url.clone();
+        let saved_norm_url = normalize_base_url(&saved_url);
+        if synced_ok
+            && !form_models.is_empty()
+            && normalize_base_url(&form_url) == saved_norm_url
+            && !deleted_key
+        {
+            if let Ok(mut pool) = self.core.model_pool.lock() {
+                *pool = ModelPool {
+                    provider: saved_provider.clone(),
+                    base_url: saved_norm_url,
+                    models: form_models,
+                    model_efforts: form_efforts,
+                };
+            }
+        } else {
+            if let Ok(mut pool) = self.core.model_pool.lock() {
+                *pool = ModelPool::default();
+            }
+            if !saved_url.trim().is_empty() {
+                spawn_models_sync_core(
+                    Arc::clone(&self.core),
+                    saved_url,
+                    settings::normalize_provider(&saved_provider),
+                    true,
+                    None,
+                    SyncOrigin::Active,
+                );
+            }
+        }
+
         if let Ok(mut g) = self.core.settings.lock() {
             *g = saved;
         }
         self.ui.show_settings = false;
+        self.ui.header_models_open = false;
         self.ui.error = None;
         self.ui.key_read_failed_provider = None;
         self.form = None;
@@ -710,6 +859,7 @@ impl WindowApp {
                 }
                 UiEvent::StreamStarted => {
                     self.ui.show_settings = false;
+                    self.ui.header_models_open = false;
                     self.form = None;
                     self.ui.streaming = true;
                     self.ui.has_capture = true;
@@ -748,16 +898,115 @@ impl WindowApp {
                     need_paint = true;
                 }
                 UiEvent::ModelsSynced(res) => {
-                    if !res.stale {
-                        if let Some(f) = self.form.as_mut() {
-                            f.syncing_models = false;
-                            if !res.models.is_empty() {
-                                f.synced_models = res.models;
+                    let active_matches = self.core.settings.lock().ok().is_some_and(|s| {
+                        settings::normalize_provider(&s.provider) == res.provider
+                            && normalize_base_url(&s.base_url) == res.base_url
+                    });
+                    match res.origin {
+                        SyncOrigin::Active => {
+                            self.ui.header_models_syncing = false;
+                            if active_matches {
+                                if let Ok(mut pool) = self.core.model_pool.lock() {
+                                    if res.ok {
+                                        *pool = ModelPool {
+                                            provider: res.provider.clone(),
+                                            base_url: res.base_url.clone(),
+                                            models: res.models.clone(),
+                                            model_efforts: res.model_efforts.clone(),
+                                        };
+                                    } else {
+                                        *pool = ModelPool::default();
+                                    }
+                                }
                             }
-                            f.effort_options = res.effort_options;
-                            f.selected_effort = res.selected_effort;
-                            f.effort_hint = res.hint;
-                            need_paint = true;
+                            if self.ui.header_models_open || self.ui.view() != ViewKind::Settings {
+                                need_paint = true;
+                            }
+                        }
+                        SyncOrigin::Form => {
+                            if res.ok
+                                && active_matches
+                                && self.form.as_ref().is_none_or(|f| !f.api_key_dirty)
+                            {
+                                if let Ok(mut pool) = self.core.model_pool.lock() {
+                                    *pool = ModelPool {
+                                        provider: res.provider.clone(),
+                                        base_url: res.base_url.clone(),
+                                        models: res.models.clone(),
+                                        model_efforts: res.model_efforts.clone(),
+                                    };
+                                }
+                            }
+                            if let Some(f) = self.form.as_mut() {
+                                if f.provider == res.provider
+                                    && normalize_base_url(&f.base_url.text) == res.base_url
+                                {
+                                    f.syncing_models = false;
+                                    if res.ok {
+                                        f.synced_pool_valid = true;
+                                        f.synced_models = res.models;
+                                        f.synced_efforts = res.model_efforts;
+                                        let switched = if let Some(picked) =
+                                            settings::pick_model_from_pool(
+                                                &f.model.text,
+                                                &f.synced_models,
+                                                f.model_dirty,
+                                            )
+                                        {
+                                            f.model.set_text(picked);
+                                            true
+                                        } else {
+                                            false
+                                        };
+                                        let pref = if switched {
+                                            settings::reconcile_effort_for_model(
+                                                &f.model.text,
+                                                &f.selected_effort,
+                                                &f.synced_efforts,
+                                            )
+                                        } else {
+                                            f.selected_effort.clone()
+                                        };
+                                        let eff = settings::resolve_effort_options(
+                                            &f.provider,
+                                            &f.model.text,
+                                            &pref,
+                                            &f.synced_efforts,
+                                        );
+                                        f.effort_options = eff.options;
+                                        f.selected_effort = eff.selected;
+                                        f.effort_hint = ai::format_models_sync_hint(
+                                            f.synced_models.len(),
+                                            &f.model.text,
+                                            eff.from_api,
+                                            true,
+                                            None,
+                                        );
+                                        f.dropdown_scroll = f.dropdown_scroll.min(
+                                            f.synced_models
+                                                .len()
+                                                .saturating_sub(MAX_DROPDOWN_VISIBLE),
+                                        );
+                                    } else {
+                                        f.synced_pool_valid = false;
+                                        f.synced_models.clear();
+                                        f.synced_efforts.clear();
+                                        if f.open_dropdown == Some(DropdownKind::SyncedModels) {
+                                            f.open_dropdown = None;
+                                        }
+                                        let eff = settings::resolve_effort_options(
+                                            &f.provider,
+                                            &f.model.text,
+                                            &f.selected_effort,
+                                            &HashMap::new(),
+                                        );
+                                        f.effort_options = eff.options;
+                                        f.selected_effort = eff.selected;
+                                        f.effort_hint = res.hint;
+                                    }
+                                    need_paint = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -836,11 +1085,44 @@ impl WindowApp {
     }
 
     fn handle_left_down(&mut self, dx: f32, dy: f32) {
+        let mut closed_header_popup = false;
+        if self.ui.header_models_open && self.ui.view() != ViewKind::Settings {
+            match self.hit_at(dx, dy) {
+                Some(HitId::HeaderModelOption(idx)) => {
+                    let chosen = self
+                        .core
+                        .model_pool
+                        .lock()
+                        .ok()
+                        .and_then(|p| p.models.get(idx).cloned());
+                    if let Some(m) = chosen {
+                        self.switch_active_model(m);
+                    } else {
+                        self.ui.header_models_open = false;
+                        self.paint_now();
+                    }
+                    return;
+                }
+                Some(HitId::ModelChip) => {
+                    self.ui.header_models_open = false;
+                    self.paint_now();
+                    return;
+                }
+                _ => {
+                    self.ui.header_models_open = false;
+                    closed_header_popup = true;
+                }
+            }
+        }
+
         // Check scrollbar thumb / track first.
         if let Some(thumb) = self.renderer.last_frame.thumb_rect {
             if thumb.contains(dx, dy) {
                 self.scroll.thumb_dragging = Some((dy - thumb.y, thumb.h));
                 unsafe { let _ = SetCapture(self.hwnd); }
+                if closed_header_popup {
+                    self.paint_now();
+                }
                 return;
             }
         }
@@ -849,16 +1131,23 @@ impl WindowApp {
         if self.ui.view() == ViewKind::Output {
             if let Some(url) = self.renderer.hit_test_link(dx, dy) {
                 let _ = open_external_url(&url);
+                if closed_header_popup {
+                    self.paint_now();
+                }
                 return;
             }
         }
 
         let Some(id) = self.hit_at(dx, dy) else {
+            let mut need_paint = closed_header_popup;
             if let Some(f) = self.form.as_mut() {
                 if f.open_dropdown.is_some() {
                     f.open_dropdown = None;
-                    self.paint_now();
+                    need_paint = true;
                 }
+            }
+            if need_paint {
+                self.paint_now();
             }
             return;
         };
@@ -872,11 +1161,57 @@ impl WindowApp {
             }
         }
 
+        let prev_focus = self.form.as_ref().and_then(|f| f.focused);
         let prev_hk_focus = self.form.as_ref().is_some_and(SettingsFormState::is_hotkey_focused);
 
-        match id {
-            HitId::HeaderDrag => {}
+        match id.clone() {
+            HitId::HeaderDrag => {
+                if closed_header_popup {
+                    self.paint_now();
+                }
+            }
             HitId::ModeToggle => self.toggle_mode(),
+            HitId::ModelChip => {
+                let (provider, base_url, active_model) = self
+                    .core
+                    .settings
+                    .lock()
+                    .ok()
+                    .map(|s| (settings::normalize_provider(&s.provider), s.base_url.clone(), s.model.clone()))
+                    .unwrap_or_default();
+                let norm_url = normalize_base_url(&base_url);
+                let (pool_empty, scroll_idx) = self
+                    .core
+                    .model_pool
+                    .lock()
+                    .ok()
+                    .filter(|p| p.provider == provider && p.base_url == norm_url)
+                    .map(|p| {
+                        let idx = p
+                            .models
+                            .iter()
+                            .position(|m| m == active_model.trim())
+                            .unwrap_or(0)
+                            .saturating_sub(3);
+                        (p.models.is_empty(), idx)
+                    })
+                    .unwrap_or((true, 0));
+                self.ui.header_models_open = true;
+                self.ui.header_models_scroll = scroll_idx;
+                if pool_empty && !base_url.trim().is_empty() {
+                    self.ui.header_models_syncing = true;
+                    spawn_models_sync_core(
+                        Arc::clone(&self.core),
+                        base_url,
+                        provider,
+                        true,
+                        None,
+                        SyncOrigin::Active,
+                    );
+                }
+                self.paint_now();
+            }
+            HitId::HeaderModelOption(_) => {}
             HitId::Stop => {
                 ai::cancel_active_stream(&self.core, false);
                 self.ui.streaming = false;
@@ -937,6 +1272,7 @@ impl WindowApp {
                     f.open_dropdown = if f.open_dropdown == Some(DropdownKind::Provider) {
                         None
                     } else {
+                        f.dropdown_scroll = 0;
                         Some(DropdownKind::Provider)
                     };
                     f.focused = None;
@@ -948,6 +1284,7 @@ impl WindowApp {
                     f.open_dropdown = if f.open_dropdown == Some(DropdownKind::Effort) {
                         None
                     } else {
+                        f.dropdown_scroll = 0;
                         Some(DropdownKind::Effort)
                     };
                     f.focused = None;
@@ -956,17 +1293,26 @@ impl WindowApp {
             }
             HitId::ModelsDropdownBtn => {
                 if let Some(f) = self.form.as_mut() {
-                    f.open_dropdown = if f.open_dropdown == Some(DropdownKind::SyncedModels) {
-                        None
+                    if f.open_dropdown == Some(DropdownKind::SyncedModels) {
+                        f.open_dropdown = None;
                     } else {
-                        Some(DropdownKind::SyncedModels)
-                    };
+                        f.model_filter_active = false;
+                        let cur = f.model.text.trim();
+                        f.dropdown_scroll = f
+                            .synced_models
+                            .iter()
+                            .position(|m| m == cur)
+                            .unwrap_or(0)
+                            .saturating_sub(3);
+                        f.open_dropdown = Some(DropdownKind::SyncedModels);
+                    }
                     f.focused = None;
                 }
                 self.paint_now();
             }
             HitId::DropdownOption(kind, idx) => {
                 let mut switch_prov: Option<String> = None;
+                let mut picked_model = false;
                 if let Some(f) = self.form.as_mut() {
                     f.open_dropdown = None;
                     match kind {
@@ -983,6 +1329,9 @@ impl WindowApp {
                         DropdownKind::SyncedModels => {
                             if let Some(m) = f.synced_models.get(idx) {
                                 f.model.set_text(m.clone());
+                                f.model_dirty = true;
+                                f.model_filter_active = false;
+                                picked_model = true;
                             }
                         }
                     }
@@ -990,6 +1339,9 @@ impl WindowApp {
                 if let Some(p) = switch_prov {
                     self.select_provider(&p);
                 } else {
+                    if picked_model {
+                        self.refresh_form_efforts(true, true);
+                    }
                     self.paint_now();
                 }
             }
@@ -1024,15 +1376,7 @@ impl WindowApp {
                 self.paint_now();
             }
             HitId::SyncModels => {
-                if let Some(f) = self.form.as_mut() {
-                    f.syncing_models = true;
-                    let url = f.base_url.text.clone();
-                    let prov = f.provider.clone();
-                    let model = f.model.text.trim().to_string();
-                    let eff = f.selected_effort.clone();
-                    let key = (!f.api_key.text.trim().is_empty()).then(|| f.api_key.text.trim().to_string());
-                    self.spawn_models_sync(url, prov, model, eff, false, key);
-                }
+                self.sync_form_models(false);
                 self.paint_now();
             }
             HitId::OpacitySlider => {
@@ -1068,6 +1412,22 @@ impl WindowApp {
         let now_hk_focus = self.form.as_ref().is_some_and(SettingsFormState::is_hotkey_focused);
         if prev_hk_focus && !now_hk_focus {
             self.set_shortcuts_suspended(false);
+        }
+
+        let now_focus = self.form.as_ref().and_then(|f| f.focused);
+        if matches!(prev_focus, Some(FocusTarget::ApiKey | FocusTarget::BaseUrl))
+            && now_focus != prev_focus
+            && !matches!(
+                id,
+                HitId::CancelSettings | HitId::SaveSettings | HitId::SyncModels | HitId::ToggleKeyMask
+            )
+            && self
+                .form
+                .as_ref()
+                .is_some_and(|f| f.sync_pending_on_blur && !f.base_url.text.trim().is_empty())
+        {
+            self.sync_form_models(true);
+            self.paint_now();
         }
     }
 
@@ -1124,6 +1484,11 @@ impl WindowApp {
     }
 
     fn handle_key_down(&mut self, vk: u32) {
+        if vk == VK_ESCAPE.0 as u32 && self.ui.view() != ViewKind::Settings && self.ui.header_models_open {
+            self.ui.header_models_open = false;
+            self.paint_now();
+            return;
+        }
         if self.ui.view() != ViewKind::Settings {
             return;
         }
@@ -1198,29 +1563,91 @@ impl WindowApp {
                     return;
                 }
                 b'X' => {
+                    let mut model_edited = false;
                     if let Some(f) = self.form.as_mut() {
-                        if let Some(tf) = f.active_text_field_mut() {
+                        let deleted = if let Some(tf) = f.active_text_field_mut() {
                             let s = tf.selected_text().to_string();
                             if !s.is_empty() && !tf.masked {
                                 let _ = stealth::copy_text_to_clipboard(&s);
                             }
-                            if tf.delete_selection() && target == FocusTarget::ApiKey {
-                                f.api_key_dirty = true;
+                            tf.delete_selection()
+                        } else {
+                            false
+                        };
+                        if deleted {
+                            match target {
+                                FocusTarget::ApiKey => {
+                                    f.api_key_dirty = true;
+                                    f.synced_pool_valid = false;
+                                    f.sync_pending_on_blur = true;
+                                }
+                                FocusTarget::BaseUrl => {
+                                    f.synced_pool_valid = false;
+                                    f.sync_pending_on_blur = true;
+                                }
+                                FocusTarget::Model => {
+                                    f.model_dirty = true;
+                                    f.model_filter_active = true;
+                                    f.dropdown_scroll = 0;
+                                    let cur = f.model.text.trim();
+                                    let exact = !cur.is_empty() && f.synced_models.iter().any(|m| m == cur);
+                                    let has_matches = !filter_model_pool(&f.synced_models, &f.model.text, true).is_empty();
+                                    if has_matches && !exact {
+                                        f.open_dropdown = Some(DropdownKind::SyncedModels);
+                                    } else if f.open_dropdown == Some(DropdownKind::SyncedModels) {
+                                        f.open_dropdown = None;
+                                    }
+                                    model_edited = true;
+                                }
+                                _ => {}
                             }
                         }
+                    }
+                    if model_edited {
+                        self.refresh_form_efforts(false, true);
                     }
                     self.paint_now();
                     return;
                 }
                 b'V' => {
                     if let Ok(clip) = stealth::read_text_from_clipboard() {
+                        let mut sync_now = false;
+                        let mut model_edited = false;
                         if let Some(f) = self.form.as_mut() {
                             if let Some(tf) = f.active_text_field_mut() {
                                 tf.insert_str(&clip);
                             }
-                            if target == FocusTarget::ApiKey {
-                                f.api_key_dirty = true;
+                            match target {
+                                FocusTarget::ApiKey => {
+                                    f.api_key_dirty = true;
+                                    f.synced_pool_valid = false;
+                                    sync_now = !f.base_url.text.trim().is_empty();
+                                }
+                                FocusTarget::BaseUrl => {
+                                    f.synced_pool_valid = false;
+                                    sync_now = !f.base_url.text.trim().is_empty();
+                                }
+                                FocusTarget::Model => {
+                                    f.model_dirty = true;
+                                    f.model_filter_active = true;
+                                    f.dropdown_scroll = 0;
+                                    let cur = f.model.text.trim();
+                                    let exact = !cur.is_empty() && f.synced_models.iter().any(|m| m == cur);
+                                    let has_matches = !filter_model_pool(&f.synced_models, &f.model.text, true).is_empty();
+                                    if has_matches && !exact {
+                                        f.open_dropdown = Some(DropdownKind::SyncedModels);
+                                    } else if f.open_dropdown == Some(DropdownKind::SyncedModels) {
+                                        f.open_dropdown = None;
+                                    }
+                                    model_edited = true;
+                                }
+                                _ => {}
                             }
+                        }
+                        if sync_now {
+                            self.sync_form_models(true);
+                        } else if model_edited {
+                            self.refresh_form_efforts(false, true);
                         }
                         self.paint_now();
                     }
@@ -1230,6 +1657,21 @@ impl WindowApp {
             }
         }
 
+        if vk == VK_RETURN.0 as u32 && matches!(target, FocusTarget::ApiKey | FocusTarget::BaseUrl) {
+            let sync_now = if let Some(f) = self.form.as_mut() {
+                f.synced_pool_valid = false;
+                !f.base_url.text.trim().is_empty()
+            } else {
+                false
+            };
+            if sync_now {
+                self.sync_form_models(true);
+            }
+            self.paint_now();
+            return;
+        }
+
+        let mut model_edited = false;
         if let Some(f) = self.form.as_mut() {
             let mut changed = false;
             if let Some(tf) = f.active_text_field_mut() {
@@ -1247,23 +1689,40 @@ impl WindowApp {
                     _ => return,
                 }
             }
-            if changed && target == FocusTarget::ApiKey {
-                f.api_key_dirty = true;
+            if changed {
+                match target {
+                    FocusTarget::ApiKey => {
+                        f.api_key_dirty = true;
+                        f.synced_pool_valid = false;
+                        f.sync_pending_on_blur = true;
+                    }
+                    FocusTarget::BaseUrl => {
+                        f.synced_pool_valid = false;
+                        f.sync_pending_on_blur = true;
+                    }
+                    FocusTarget::Model => {
+                        f.model_dirty = true;
+                        f.model_filter_active = true;
+                        f.dropdown_scroll = 0;
+                        let cur = f.model.text.trim();
+                        let exact = !cur.is_empty() && f.synced_models.iter().any(|m| m == cur);
+                        let has_matches = !filter_model_pool(&f.synced_models, &f.model.text, true).is_empty();
+                        if has_matches && !exact {
+                            f.open_dropdown = Some(DropdownKind::SyncedModels);
+                        } else if f.open_dropdown == Some(DropdownKind::SyncedModels) {
+                            f.open_dropdown = None;
+                        }
+                        model_edited = true;
+                    }
+                    _ => {}
+                }
             }
-            if changed && target == FocusTarget::Model {
-                let model = f.model.text.trim().to_string();
-                let prov = f.provider.clone();
-                let pref = f.selected_effort.clone();
-                let resolved = match self.core.discovered_efforts.lock() {
-                    Ok(map) => settings::resolve_effort_options(&prov, &model, &pref, &map),
-                    Err(_) => settings::resolve_effort_options(&prov, &model, &pref, &HashMap::new()),
-                };
-                f.effort_options = resolved.options;
-                f.selected_effort = resolved.selected;
-            }
-            self.caret_visible = true;
-            self.paint_now();
         }
+        if model_edited {
+            self.refresh_form_efforts(false, true);
+        }
+        self.caret_visible = true;
+        self.paint_now();
     }
 
     fn handle_char(&mut self, ch_u16: u16) {
@@ -1293,19 +1752,35 @@ impl WindowApp {
         if let Some(tf) = f.active_text_field_mut() {
             tf.insert_str(s);
         }
-        if target == FocusTarget::ApiKey {
-            f.api_key_dirty = true;
+        let mut model_edited = false;
+        match target {
+            FocusTarget::ApiKey => {
+                f.api_key_dirty = true;
+                f.synced_pool_valid = false;
+                f.sync_pending_on_blur = true;
+            }
+            FocusTarget::BaseUrl => {
+                f.synced_pool_valid = false;
+                f.sync_pending_on_blur = true;
+            }
+            FocusTarget::Model => {
+                f.model_dirty = true;
+                f.model_filter_active = true;
+                f.dropdown_scroll = 0;
+                let cur = f.model.text.trim();
+                let exact = !cur.is_empty() && f.synced_models.iter().any(|m| m == cur);
+                let has_matches = !filter_model_pool(&f.synced_models, &f.model.text, true).is_empty();
+                if has_matches && !exact {
+                    f.open_dropdown = Some(DropdownKind::SyncedModels);
+                } else if f.open_dropdown == Some(DropdownKind::SyncedModels) {
+                    f.open_dropdown = None;
+                }
+                model_edited = true;
+            }
+            _ => {}
         }
-        if target == FocusTarget::Model {
-            let model = f.model.text.trim().to_string();
-            let prov = f.provider.clone();
-            let pref = f.selected_effort.clone();
-            let resolved = match self.core.discovered_efforts.lock() {
-                Ok(map) => settings::resolve_effort_options(&prov, &model, &pref, &map),
-                Err(_) => settings::resolve_effort_options(&prov, &model, &pref, &HashMap::new()),
-            };
-            f.effort_options = resolved.options;
-            f.selected_effort = resolved.selected;
+        if model_edited {
+            self.refresh_form_efforts(false, true);
         }
         self.caret_visible = true;
         self.paint_now();
@@ -1495,6 +1970,7 @@ unsafe extern "system" fn wnd_proc(
                 if had_hk {
                     app.set_shortcuts_suspended(false);
                 }
+                app.ui.header_models_open = false;
                 if let Some(f) = app.form.as_mut() {
                     if f.is_hotkey_focused() {
                         f.focused = None;
@@ -1509,7 +1985,7 @@ unsafe extern "system" fn wnd_proc(
             if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
                 let cursor_id = match app.hover.as_ref() {
                     Some(HitId::ApiKeyInput | HitId::BaseUrlInput | HitId::ModelInput | HitId::SystemPromptInput) => IDC_IBEAM,
-                    Some(HitId::ModeToggle | HitId::Stop | HitId::Retry | HitId::CopyAll | HitId::Clear | HitId::SettingsToggle | HitId::ActionFull | HitId::ActionSnip | HitId::OpenSettings | HitId::DismissError | HitId::CopyCode(_) | HitId::Link(_) | HitId::JumpBottom | HitId::ProviderDropdown | HitId::EffortDropdown | HitId::ModelsDropdownBtn | HitId::DropdownOption(_, _) | HitId::ToggleKeyMask | HitId::SyncModels | HitId::HotkeysToggle | HitId::ResetHotkeys | HitId::CancelSettings | HitId::SaveSettings) => IDC_HAND,
+                    Some(HitId::ModeToggle | HitId::ModelChip | HitId::HeaderModelOption(_) | HitId::Stop | HitId::Retry | HitId::CopyAll | HitId::Clear | HitId::SettingsToggle | HitId::ActionFull | HitId::ActionSnip | HitId::OpenSettings | HitId::DismissError | HitId::CopyCode(_) | HitId::Link(_) | HitId::JumpBottom | HitId::ProviderDropdown | HitId::EffortDropdown | HitId::ModelsDropdownBtn | HitId::DropdownOption(_, _) | HitId::ToggleKeyMask | HitId::SyncModels | HitId::HotkeysToggle | HitId::ResetHotkeys | HitId::CancelSettings | HitId::SaveSettings) => IDC_HAND,
                     _ => IDC_ARROW,
                 };
                 let _ = SetCursor(LoadCursorW(None, cursor_id).ok());
@@ -1547,6 +2023,49 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as u16 as i16) as f32;
+            let steps = if delta > 0.0 {
+                -1isize
+            } else if delta < 0.0 {
+                1isize
+            } else {
+                0isize
+            };
+            if app.ui.view() == ViewKind::Settings {
+                if let Some(kind) = app.form.as_ref().and_then(|f| f.open_dropdown) {
+                    if let Some(f) = app.form.as_mut() {
+                        let count = match kind {
+                            DropdownKind::Provider => settings::PROVIDERS.len(),
+                            DropdownKind::Effort => f.effort_options.len(),
+                            DropdownKind::SyncedModels => filter_model_pool(
+                                &f.synced_models,
+                                &f.model.text,
+                                f.model_filter_active,
+                            )
+                            .len(),
+                        };
+                        let max_scroll = count.saturating_sub(MAX_DROPDOWN_VISIBLE);
+                        f.dropdown_scroll = (f.dropdown_scroll as isize + steps)
+                            .clamp(0, max_scroll as isize)
+                            as usize;
+                    }
+                    app.paint_now();
+                    return LRESULT(0);
+                }
+            } else if app.ui.header_models_open {
+                let count = app
+                    .core
+                    .model_pool
+                    .lock()
+                    .ok()
+                    .map(|p| p.models.len())
+                    .unwrap_or(0);
+                let max_scroll = count.saturating_sub(MAX_DROPDOWN_VISIBLE);
+                app.ui.header_models_scroll = (app.ui.header_models_scroll as isize + steps)
+                    .clamp(0, max_scroll as isize)
+                    as usize;
+                app.paint_now();
+                return LRESULT(0);
+            }
             app.scroll.scroll_by(-delta * 0.5);
             app.paint_now();
             LRESULT(0)
@@ -1700,6 +2219,19 @@ pub fn run() {
         // Paint layered surface first, then apply stealth + WDA_EXCLUDEFROMCAPTURE before/after show.
         (*raw_ptr).paint_now();
         let _ = stealth::show_window_no_activate(hwnd, false);
+
+        if let Ok(s) = core.settings.lock().map(|s| s.clone()) {
+            if !s.base_url.trim().is_empty() {
+                spawn_models_sync_core(
+                    Arc::clone(&core),
+                    s.base_url.clone(),
+                    settings::normalize_provider(&s.provider),
+                    true,
+                    None,
+                    SyncOrigin::Active,
+                );
+            }
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).0 > 0 {

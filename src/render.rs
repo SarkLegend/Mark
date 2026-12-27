@@ -4,8 +4,9 @@ use crate::markdown::{
 };
 use crate::settings::{self, HotkeyConfig, Settings};
 use crate::ui_state::{
-    format_model_chip, format_opacity_pct, DropdownKind, FocusTarget, HitId, HitRegion, RectF,
-    ScrollState, SettingsFormState, TextFieldState, UiState, ViewKind,
+    filter_model_pool, format_model_chip, format_opacity_pct, DropdownKind, FocusTarget, HitId,
+    HitRegion, RectF, ScrollState, SettingsFormState, TextFieldState, UiState, ViewKind,
+    MAX_DROPDOWN_VISIBLE,
 };
 use std::collections::HashMap;
 use std::f32::consts::PI;
@@ -461,6 +462,7 @@ impl Renderer {
         dpi: f32,
         ui: &UiState,
         settings: &Settings,
+        pool_models: &[String],
         active_hotkeys: &HotkeyConfig,
         form: Option<&SettingsFormState>,
         scroll: &mut ScrollState,
@@ -523,7 +525,7 @@ impl Renderer {
         );
 
         // Header
-        self.draw_header(w, ui, settings, hover, &mut hits);
+        self.draw_header(w, ui, settings, pool_models, hover, &mut hits);
 
         // Footer
         self.draw_footer(w, h, active_hotkeys);
@@ -655,6 +657,9 @@ impl Renderer {
                     hits.extend(popup_hits);
                 }
             }
+        } else if ui.header_models_open {
+            let popup_hits = self.draw_header_models_popup(w, vp_rect, settings, ui, pool_models, &hits, hover);
+            hits.extend(popup_hits);
         }
 
         unsafe {
@@ -712,6 +717,7 @@ impl Renderer {
         w: f32,
         ui: &UiState,
         settings: &Settings,
+        pool_models: &[String],
         hover: Option<&HitId>,
         hits: &mut Vec<HitRegion>,
     ) {
@@ -848,13 +854,24 @@ impl Renderer {
         if w >= 384.0 && chip_avail > 48.0 {
             let chip = format_model_chip(&settings.model, &settings.reasoning_effort);
             if !chip.is_empty() {
-                let lay = self.layout_text(&chip, &self.fmt.mono_10.clone(), chip_avail - 10.0, 18.0, false);
+                let clickable = !in_settings && ui.interactive;
+                let show_chev = clickable && !pool_models.is_empty();
+                let text_pad_r = if show_chev { 20.0 } else { 10.0 };
+                let lay = self.layout_text(&chip, &self.fmt.mono_10.clone(), (chip_avail - text_pad_r).max(12.0), 18.0, false);
                 let (tw, _) = Self::measure_layout(&lay);
-                let cw = (tw + 12.0).min(chip_avail);
+                let cw = (tw + if show_chev { 22.0 } else { 12.0 }).min(chip_avail);
                 let cr = RectF::new(chip_x, (HEADER_H - 19.0) * 0.5, cw, 19.0);
-                self.fill_round(cr, 4.0, rgba(255, 255, 255, 14));
-                self.stroke_round(cr, 4.0, rgba(255, 255, 255, 18), 1.0);
-                self.draw_text_simple(&chip, &self.fmt.mono_10.clone(), RectF::new(cr.x + 6.0, cr.y, cr.w - 10.0, cr.h), C_TEXT_MUTED, false, true, true);
+                let active = clickable && (hover == Some(&HitId::ModelChip) || ui.header_models_open);
+                self.fill_round(cr, 4.0, if active { rgba(56, 189, 248, 36) } else { rgba(255, 255, 255, 14) });
+                self.stroke_round(cr, 4.0, if active { rgba(56, 189, 248, 120) } else { rgba(255, 255, 255, 18) }, 1.0);
+                let text_w = (cr.w - text_pad_r).max(8.0);
+                self.draw_text_simple(&chip, &self.fmt.mono_10.clone(), RectF::new(cr.x + 6.0, cr.y, text_w, cr.h), if active { C_TEXT_PRIMARY } else { C_TEXT_MUTED }, false, true, true);
+                if show_chev {
+                    self.draw_text_simple(if ui.header_models_open { "▴" } else { "▾" }, &self.fmt.ui_10.clone(), RectF::new(cr.right() - 14.0, cr.y, 12.0, cr.h), if active { C_BRAND_SOFT } else { C_TEXT_MUTED }, true, true, false);
+                }
+                if clickable {
+                    hits.push(HitRegion { rect: cr, id: HitId::ModelChip });
+                }
             }
         }
         // Header drag region sits underneath interactive buttons (lower precedence when hit-testing in reverse).
@@ -1719,7 +1736,12 @@ impl Renderer {
         }
 
         // Model + Sync button
-        self.draw_text_simple("Model *", &self.fmt.ui_11_semi.clone(), RectF::new(fx, y, fw - 86.0, 16.0), C_TEXT_BODY, false, true, false);
+        let model_lbl = if form.synced_models.is_empty() {
+            "Model *".to_string()
+        } else {
+            format!("Model * ({})", form.synced_models.len())
+        };
+        self.draw_text_simple(&model_lbl, &self.fmt.ui_11_semi.clone(), RectF::new(fx, y, fw - 86.0, 16.0), C_TEXT_BODY, false, true, false);
         let sync_r = RectF::new(fx + fw - 84.0, y - 1.0, 84.0, 18.0);
         let sync_lbl = if form.syncing_models { "Syncing…" } else { "Sync models" };
         self.draw_text_simple(sync_lbl, &self.fmt.ui_11_semi.clone(), sync_r, if hover == Some(&HitId::SyncModels) { C_BRAND_SOFT } else { C_BRAND }, false, true, false);
@@ -1734,7 +1756,14 @@ impl Renderer {
         hits.push(HitRegion { rect: model_r, id: HitId::ModelInput });
         if has_models {
             let dd_btn = RectF::new(fx + model_w + 4.0, y, 24.0, 28.0);
-            self.draw_secondary_btn(dd_btn, "▾", hover == Some(&HitId::ModelsDropdownBtn));
+            let dd_open = form.open_dropdown == Some(DropdownKind::SyncedModels);
+            if dd_open {
+                self.fill_round(dd_btn, 6.0, rgba(56, 189, 248, 36));
+                self.stroke_round(dd_btn, 6.0, C_BRAND, 1.4);
+                self.draw_text_simple("▴", &self.fmt.ui_11_semi.clone(), dd_btn, C_BRAND_SOFT, true, true, false);
+            } else {
+                self.draw_secondary_btn(dd_btn, "▾", hover == Some(&HitId::ModelsDropdownBtn));
+            }
             hits.push(HitRegion { rect: dd_btn, id: HitId::ModelsDropdownBtn });
         }
         y += 32.0;
@@ -2014,6 +2043,65 @@ impl Renderer {
         })
     }
 
+    fn draw_popup_list(
+        &mut self,
+        popup: RectF,
+        items: &[(usize, &str, bool)],
+        scroll_offset: usize,
+        hover: Option<&HitId>,
+        make_id: impl Fn(usize) -> HitId,
+    ) -> Vec<HitRegion> {
+        let mut out = Vec::new();
+        self.fill_round(popup, 8.0, C_SURFACE_ELEVATED);
+        self.stroke_round(popup, 8.0, C_BORDER_CONTROL, 1.0);
+
+        let row_h = 25.0;
+        let fit_rows = ((popup.h - 8.0) / row_h).floor().max(1.0) as usize;
+        let max_vis = MAX_DROPDOWN_VISIBLE.min(fit_rows);
+        let scrollable = items.len() > max_vis;
+        let start = scroll_offset.min(items.len().saturating_sub(max_vis));
+        let right_pad = if scrollable { 10.0 } else { 4.0 };
+
+        for (vis_i, (orig_idx, label, selected)) in items.iter().skip(start).take(max_vis).enumerate() {
+            let rr = RectF::new(
+                popup.x + 4.0,
+                popup.y + 4.0 + vis_i as f32 * row_h,
+                (popup.w - 4.0 - right_pad).max(16.0),
+                row_h,
+            );
+            let id = make_id(*orig_idx);
+            let hov = hover == Some(&id);
+            if hov {
+                self.fill_round(rr, 5.0, rgba(56, 189, 248, 48));
+            } else if *selected {
+                self.fill_round(rr, 5.0, rgba(56, 189, 248, 28));
+            }
+            self.draw_text_simple(
+                label,
+                &if *selected { self.fmt.ui_11_semi.clone() } else { self.fmt.ui_11.clone() },
+                RectF::new(rr.x + 8.0, rr.y, (rr.w - 14.0).max(8.0), rr.h),
+                if hov { C_WHITE } else if *selected { C_BRAND_SOFT } else { C_TEXT_BODY },
+                false,
+                true,
+                true,
+            );
+            out.push(HitRegion { rect: rr, id });
+        }
+
+        if scrollable {
+            let track = RectF::new(popup.right() - 6.0, popup.y + 6.0, 3.0, (popup.h - 12.0).max(12.0));
+            self.fill_round(track, 1.5, rgba(148, 163, 184, 48));
+            let ratio = max_vis as f32 / items.len() as f32;
+            let thumb_h = (track.h * ratio).max(18.0).min(track.h);
+            let max_scroll = items.len().saturating_sub(max_vis).max(1) as f32;
+            let frac = (start as f32 / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = track.y + (track.h - thumb_h) * frac;
+            self.fill_round(RectF::new(track.x, thumb_y, track.w, thumb_h), 1.5, rgba(148, 163, 184, 150));
+        }
+
+        out
+    }
+
     fn draw_dropdown_popup(
         &mut self,
         vp: RectF,
@@ -2022,14 +2110,13 @@ impl Renderer {
         existing_hits: &[HitRegion],
         hover: Option<&HitId>,
     ) -> Vec<HitRegion> {
-        let mut out = Vec::new();
         let anchor_id = match kind {
             DropdownKind::Provider => HitId::ProviderDropdown,
             DropdownKind::Effort => HitId::EffortDropdown,
             DropdownKind::SyncedModels => HitId::ModelInput,
         };
         let Some(anchor) = existing_hits.iter().rev().find(|h| h.id == anchor_id).map(|h| h.rect) else {
-            return out;
+            return Vec::new();
         };
         let items: Vec<(usize, &str, bool)> = match kind {
             DropdownKind::Provider => settings::PROVIDERS
@@ -2044,31 +2131,14 @@ impl Renderer {
                 .map(|(i, o)| (i, o.label.as_str(), o.value == form.selected_effort))
                 .collect(),
             DropdownKind::SyncedModels => {
-                let q = form.model.text.trim().to_ascii_lowercase();
-                let mut filtered: Vec<(usize, &str, bool)> = form
-                    .synced_models
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, m)| q.is_empty() || m.to_ascii_lowercase().contains(&q))
-                    .map(|(i, m)| (i, m.as_str(), m == &form.model.text))
-                    .collect();
-                if filtered.is_empty() {
-                    filtered = form
-                        .synced_models
-                        .iter()
-                        .enumerate()
-                        .map(|(i, m)| (i, m.as_str(), m == &form.model.text))
-                        .collect();
-                }
-                filtered
+                filter_model_pool(&form.synced_models, &form.model.text, form.model_filter_active)
             }
         };
         if items.is_empty() {
-            return out;
+            return Vec::new();
         }
         let row_h = 25.0;
-        let max_vis = 8;
-        let popup_h = (items.len().min(max_vis) as f32) * row_h + 8.0;
+        let popup_h = (items.len().min(MAX_DROPDOWN_VISIBLE) as f32) * row_h + 8.0;
         let popup_w = if kind == DropdownKind::SyncedModels {
             anchor.w + 28.0
         } else {
@@ -2080,30 +2150,52 @@ impl Renderer {
             (anchor.y - popup_h - 4.0).max(vp.y + 4.0)
         };
         let popup = RectF::new(anchor.x, py, popup_w, popup_h);
-        self.fill_round(popup, 8.0, C_SURFACE_ELEVATED);
-        self.stroke_round(popup, 8.0, C_BORDER_CONTROL, 1.0);
+        self.draw_popup_list(popup, &items, form.dropdown_scroll, hover, |orig_idx| {
+            HitId::DropdownOption(kind, orig_idx)
+        })
+    }
 
-        for (vis_i, (orig_idx, label, selected)) in items.iter().take(max_vis).enumerate() {
-            let rr = RectF::new(popup.x + 4.0, popup.y + 4.0 + vis_i as f32 * row_h, popup.w - 8.0, row_h);
-            let id = HitId::DropdownOption(kind, *orig_idx);
-            let hov = hover == Some(&id);
-            if hov {
-                self.fill_round(rr, 5.0, rgba(56, 189, 248, 48));
-            } else if *selected {
-                self.fill_round(rr, 5.0, rgba(56, 189, 248, 28));
-            }
-            self.draw_text_simple(
-                label,
-                &if *selected { self.fmt.ui_11_semi.clone() } else { self.fmt.ui_11.clone() },
-                RectF::new(rr.x + 8.0, rr.y, rr.w - 14.0, rr.h),
-                if hov { C_WHITE } else if *selected { C_BRAND_SOFT } else { C_TEXT_BODY },
-                false,
-                true,
-                true,
-            );
-            out.push(HitRegion { rect: rr, id });
+    #[allow(clippy::too_many_arguments)]
+    fn draw_header_models_popup(
+        &mut self,
+        w: f32,
+        vp: RectF,
+        settings: &Settings,
+        ui: &UiState,
+        pool_models: &[String],
+        existing_hits: &[HitRegion],
+        hover: Option<&HitId>,
+    ) -> Vec<HitRegion> {
+        let anchor = existing_hits.iter().rev().find(|h| h.id == HitId::ModelChip).map(|h| h.rect);
+        let (anchor_x, anchor_w) = anchor.map_or((16.0, 220.0), |r| (r.x, r.w));
+        let popup_w = anchor_w.max(220.0).min((w - 16.0).max(120.0));
+        let px = anchor_x.min(w - popup_w - 8.0).max(8.0);
+        let py = HEADER_H + 3.0;
+
+        if pool_models.is_empty() {
+            let popup = RectF::new(px, py, popup_w, 34.0);
+            self.fill_round(popup, 8.0, C_SURFACE_ELEVATED);
+            self.stroke_round(popup, 8.0, C_BORDER_CONTROL, 1.0);
+            let msg = if ui.header_models_syncing {
+                "Syncing models…"
+            } else {
+                "No models available — open Settings"
+            };
+            self.draw_text_simple(msg, &self.fmt.ui_11.clone(), RectF::new(popup.x + 10.0, popup.y, popup.w - 20.0, popup.h), C_TEXT_MUTED, false, true, true);
+            return Vec::new();
         }
-        out
+
+        let cur = settings.model.trim();
+        let items: Vec<(usize, &str, bool)> = pool_models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (i, m.as_str(), m == cur))
+            .collect();
+        let row_h = 25.0;
+        let desired_h = (items.len().min(MAX_DROPDOWN_VISIBLE) as f32) * row_h + 8.0;
+        let popup_h = desired_h.min((vp.h - 6.0).max(row_h + 8.0));
+        let popup = RectF::new(px, py, popup_w, popup_h);
+        self.draw_popup_list(popup, &items, ui.header_models_scroll, hover, HitId::HeaderModelOption)
     }
 
     fn draw_scrollbar(

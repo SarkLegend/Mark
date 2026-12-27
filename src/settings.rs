@@ -305,6 +305,42 @@ pub fn effort_label(value: &str) -> &str {
     }
 }
 
+pub fn pick_model_from_pool(
+    current: &str,
+    pool: &[String],
+    user_edited: bool,
+) -> Option<String> {
+    let first = pool.first()?;
+    let cur = current.trim();
+    if cur.is_empty() {
+        return Some(first.clone());
+    }
+    if pool.iter().any(|m| m == cur) {
+        return None;
+    }
+    (!user_edited).then(|| first.clone())
+}
+
+pub fn reconcile_effort_for_model(
+    model: &str,
+    current_effort: &str,
+    discovered: &HashMap<String, Vec<String>>,
+) -> String {
+    let cur = current_effort.trim();
+    if cur.is_empty() || cur == DEFAULT_REASONING_EFFORT {
+        return DEFAULT_REASONING_EFFORT.into();
+    }
+    if let Some(effs) = discovered.get(model.trim()).filter(|v| !v.is_empty()) {
+        if effs.iter().any(|e| e == cur) {
+            cur.to_string()
+        } else {
+            DEFAULT_REASONING_EFFORT.into()
+        }
+    } else {
+        cur.to_string()
+    }
+}
+
 pub fn resolve_effort_options(
     provider: &str,
     model: &str,
@@ -889,5 +925,31 @@ mod tests {
             plan_api_key_update(Some(" sk-1 "), true),
             ApiKeyAction::Set("sk-1")
         );
+    }
+
+    #[test]
+    fn pick_model_from_pool_and_reconcile_effort_handle_edge_cases() {
+        let pool = vec!["gpt-6-1-sol".to_string(), "gpt-6-luna".to_string()];
+
+        assert_eq!(pick_model_from_pool("", &[], false), None);
+        assert_eq!(pick_model_from_pool("old", &[], false), None);
+        assert_eq!(pick_model_from_pool("  ", &pool, true), Some("gpt-6-1-sol".into()));
+        assert_eq!(pick_model_from_pool("gpt-6-luna", &pool, false), None);
+        assert_eq!(pick_model_from_pool("gpt-6-luna", &pool, true), None);
+        assert_eq!(
+            pick_model_from_pool("stale-default", &pool, false),
+            Some("gpt-6-1-sol".into())
+        );
+        assert_eq!(pick_model_from_pool("my-custom-model", &pool, true), None);
+
+        let discovered = HashMap::from([(
+            "gpt-6-1-sol".to_string(),
+            vec!["low".into(), "medium".into(), "high".into()],
+        )]);
+        assert_eq!(reconcile_effort_for_model("gpt-6-1-sol", "", &discovered), "default");
+        assert_eq!(reconcile_effort_for_model("gpt-6-1-sol", "default", &discovered), "default");
+        assert_eq!(reconcile_effort_for_model("gpt-6-1-sol", "high", &discovered), "high");
+        assert_eq!(reconcile_effort_for_model("gpt-6-1-sol", "xhigh", &discovered), "default");
+        assert_eq!(reconcile_effort_for_model("unknown-model", "xhigh", &discovered), "xhigh");
     }
 }

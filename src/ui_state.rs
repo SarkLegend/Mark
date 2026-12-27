@@ -29,6 +29,9 @@ pub struct UiState {
     pub spinner_phase: f32,
     pub copy_all_feedback: Option<(bool, Instant)>,
     pub code_copy_feedback: HashMap<usize, (bool, Instant)>,
+    pub header_models_open: bool,
+    pub header_models_scroll: usize,
+    pub header_models_syncing: bool,
 }
 
 impl Default for UiState {
@@ -48,6 +51,9 @@ impl Default for UiState {
             spinner_phase: 0.0,
             copy_all_feedback: None,
             code_copy_feedback: HashMap::new(),
+            header_models_open: false,
+            header_models_scroll: 0,
+            header_models_syncing: false,
         }
     }
 }
@@ -134,6 +140,30 @@ pub fn format_thousands(n: usize) -> String {
 
 pub fn format_opacity_pct(opacity: f64) -> String {
     format!("{}%", (settings::clamp_opacity(opacity) * 100.0).round() as i64)
+}
+
+pub const MAX_DROPDOWN_VISIBLE: usize = 8;
+
+pub fn filter_model_pool<'a>(
+    pool: &'a [String],
+    current: &str,
+    filter_active: bool,
+) -> Vec<(usize, &'a str, bool)> {
+    let cur = current.trim();
+    let exact = !cur.is_empty() && pool.iter().any(|m| m == cur);
+    if !filter_active || cur.is_empty() || exact {
+        return pool
+            .iter()
+            .enumerate()
+            .map(|(i, m)| (i, m.as_str(), m == cur))
+            .collect();
+    }
+    let q = cur.to_ascii_lowercase();
+    pool.iter()
+        .enumerate()
+        .filter(|(_, m)| m.to_ascii_lowercase().contains(&q))
+        .map(|(i, m)| (i, m.as_str(), false))
+        .collect()
 }
 
 pub fn format_model_chip(model: &str, effort: &str) -> String {
@@ -521,6 +551,12 @@ pub struct SettingsFormState {
     pub base_url: TextFieldState,
     pub model: TextFieldState,
     pub synced_models: Vec<String>,
+    pub synced_efforts: HashMap<String, Vec<String>>,
+    pub model_dirty: bool,
+    pub model_filter_active: bool,
+    pub sync_pending_on_blur: bool,
+    pub synced_pool_valid: bool,
+    pub dropdown_scroll: usize,
     pub effort_options: Vec<EffortOption>,
     pub selected_effort: String,
     pub effort_hint: String,
@@ -557,6 +593,12 @@ impl SettingsFormState {
             base_url: TextFieldState::new(s.base_url.clone(), false, false),
             model: TextFieldState::new(s.model.clone(), false, false),
             synced_models: Vec::new(),
+            synced_efforts: HashMap::new(),
+            model_dirty: false,
+            model_filter_active: false,
+            sync_pending_on_blur: false,
+            synced_pool_valid: false,
+            dropdown_scroll: 0,
             effort_options: resolved.options,
             selected_effort: resolved.selected,
             effort_hint: String::new(),
@@ -629,6 +671,8 @@ impl RectF {
 pub enum HitId {
     HeaderDrag,
     ModeToggle,
+    ModelChip,
+    HeaderModelOption(usize),
     Stop,
     Retry,
     CopyAll,
@@ -788,5 +832,37 @@ mod tests {
         s.jump_to_bottom();
         assert_eq!(s.offset_y, 800.0);
         assert!(s.pinned);
+    }
+
+    #[test]
+    fn filter_model_pool_keeps_full_pool_until_user_filters_non_exact() {
+        let pool = vec![
+            "deepseek-v4-1-flash-1017".to_string(),
+            "gpt-6-1-sol".to_string(),
+            "GPT-6-Luna".to_string(),
+        ];
+
+        // Exact match with filter_active still shows the full pool and highlights current.
+        let exact = filter_model_pool(&pool, "deepseek-v4-1-flash-1017", true);
+        assert_eq!(
+            exact,
+            vec![
+                (0, "deepseek-v4-1-flash-1017", true),
+                (1, "gpt-6-1-sol", false),
+                (2, "GPT-6-Luna", false),
+            ]
+        );
+
+        // Inactive filter shows full pool even for an unknown custom string.
+        let full = filter_model_pool(&pool, "custom-unknown", false);
+        assert_eq!(full.len(), 3);
+        assert!(full.iter().all(|(_, _, sel)| !sel));
+
+        // Partial query with active filter matches case-insensitively.
+        let partial = filter_model_pool(&pool, "gpt-6", true);
+        assert_eq!(partial, vec![(1, "gpt-6-1-sol", false), (2, "GPT-6-Luna", false)]);
+
+        // Non-matching query with active filter returns empty.
+        assert!(filter_model_pool(&pool, "does-not-exist", true).is_empty());
     }
 }
