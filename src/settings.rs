@@ -1,6 +1,7 @@
 use keyring::{Entry, Error as KeyringError};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -314,7 +315,19 @@ impl Settings {
 }
 
 fn normalize_prompt_presets(s: &mut Settings) {
+    if s.prompt_presets.is_empty() {
+        if s.active_preset.is_some_and(|i| i >= s.preset_count()) {
+            s.active_preset = None;
+        }
+        return;
+    }
+    let old_active = s.active_preset;
+    let mut new_active = None;
+    let mut old_idx = 0usize;
+    let mut new_idx = 0usize;
     s.prompt_presets.retain_mut(|p| {
+        let idx = old_idx;
+        old_idx += 1;
         let name = p.name.trim();
         if name.is_empty() || p.prompt.trim().is_empty() {
             return false;
@@ -322,11 +335,13 @@ fn normalize_prompt_presets(s: &mut Settings) {
         if name.len() != p.name.len() {
             p.name = name.to_string();
         }
+        if old_active == Some(idx) {
+            new_active = Some(new_idx);
+        }
+        new_idx += 1;
         true
     });
-    if s.active_preset.is_some_and(|i| i >= s.preset_count()) {
-        s.active_preset = None;
-    }
+    s.active_preset = new_active;
 }
 
 pub fn clamp_window_bounds(
@@ -767,6 +782,20 @@ pub fn load_from_path(path: &Path) -> Settings {
     parsed
 }
 
+pub fn temp_settings_path(path: &Path) -> PathBuf {
+    match path.file_name() {
+        Some(file_name) => {
+            let mut name = OsString::from(file_name);
+            name.push(".tmp");
+            match path.parent() {
+                Some(parent) => parent.join(name),
+                None => PathBuf::from(name),
+            }
+        }
+        None => path.join("settings.json.tmp"),
+    }
+}
+
 pub fn save_to_path(path: &Path, settings: &Settings) -> Result<Settings, String> {
     let mut normalized = settings.clone();
     normalized.provider = normalize_provider(&normalized.provider);
@@ -792,10 +821,10 @@ pub fn save_to_path(path: &Path, settings: &Settings) -> Result<Settings, String
         normalized.model = normalized.model.trim().to_string();
     }
 
-    let parent = path
-        .parent()
-        .ok_or_else(|| "settings path has no parent".to_string())?;
-    let tmp_path = parent.join("settings.json.tmp");
+    if path.parent().is_none() {
+        return Err("settings path has no parent".to_string());
+    }
+    let tmp_path = temp_settings_path(path);
     let json = serde_json::to_string_pretty(&normalized)
         .map_err(|e| format!("serialize settings failed: {e}"))?;
 
@@ -1591,6 +1620,122 @@ mod tests {
     }
 
     #[test]
+    fn normalize_prompt_presets_remaps_and_clears_active_index() {
+        let dir = temp_dir("presets-remap");
+        let path = dir.join("settings.json");
+
+        // Deleting an earlier blank-name preset shifts active_preset down.
+        let shifted = Settings {
+            prompt_presets: vec![
+                PromptPreset {
+                    name: "   ".into(),
+                    prompt: "drop".into(),
+                },
+                PromptPreset {
+                    name: "A".into(),
+                    prompt: "pa".into(),
+                },
+                PromptPreset {
+                    name: "B".into(),
+                    prompt: "pb".into(),
+                },
+            ],
+            active_preset: Some(2),
+            ..Default::default()
+        };
+        let saved_shifted = save_to_path(&path, &shifted).unwrap();
+        assert_eq!(saved_shifted.prompt_presets.len(), 2);
+        assert_eq!(saved_shifted.active_preset, Some(1));
+        assert_eq!(saved_shifted.active_system_prompt(), "pb");
+        let loaded_shifted = load_from_path(&path);
+        assert_eq!(loaded_shifted.active_preset, Some(1));
+        assert_eq!(loaded_shifted.active_system_prompt(), "pb");
+
+        // Deleting active preset at index 0 clears to None instead of switching to next.
+        let drop_first = Settings {
+            prompt_presets: vec![
+                PromptPreset {
+                    name: "A".into(),
+                    prompt: "   ".into(),
+                },
+                PromptPreset {
+                    name: "B".into(),
+                    prompt: "pb".into(),
+                },
+            ],
+            active_preset: Some(0),
+            ..Default::default()
+        };
+        let saved_drop_first = save_to_path(&path, &drop_first).unwrap();
+        assert_eq!(saved_drop_first.prompt_presets.len(), 1);
+        assert_eq!(saved_drop_first.active_preset, None);
+        assert_eq!(saved_drop_first.active_system_prompt(), DEFAULT_SYSTEM_PROMPT);
+
+        // Deleting active preset in the middle clears to None.
+        let drop_mid = Settings {
+            prompt_presets: vec![
+                PromptPreset {
+                    name: "A".into(),
+                    prompt: "pa".into(),
+                },
+                PromptPreset {
+                    name: "Mid".into(),
+                    prompt: "".into(),
+                },
+                PromptPreset {
+                    name: "B".into(),
+                    prompt: "pb".into(),
+                },
+            ],
+            active_preset: Some(1),
+            ..Default::default()
+        };
+        let saved_drop_mid = save_to_path(&path, &drop_mid).unwrap();
+        assert_eq!(saved_drop_mid.prompt_presets.len(), 2);
+        assert_eq!(saved_drop_mid.active_preset, None);
+
+        // Deleting all custom presets clears active_preset instead of activating DEFAULT_PRESETS[0].
+        let drop_all = Settings {
+            prompt_presets: vec![
+                PromptPreset {
+                    name: "  ".into(),
+                    prompt: "pa".into(),
+                },
+                PromptPreset {
+                    name: "B".into(),
+                    prompt: "  ".into(),
+                },
+            ],
+            active_preset: Some(0),
+            ..Default::default()
+        };
+        let saved_drop_all = save_to_path(&path, &drop_all).unwrap();
+        assert!(saved_drop_all.prompt_presets.is_empty());
+        assert_eq!(saved_drop_all.active_preset, None);
+        assert_eq!(saved_drop_all.active_system_prompt(), DEFAULT_SYSTEM_PROMPT);
+
+        // Already-empty prompt_presets preserves valid built-in preset index, clears out-of-range.
+        let builtin = Settings {
+            prompt_presets: Vec::new(),
+            active_preset: Some(1),
+            ..Default::default()
+        };
+        let saved_builtin = save_to_path(&path, &builtin).unwrap();
+        assert_eq!(saved_builtin.active_preset, Some(1));
+        assert_eq!(saved_builtin.active_system_prompt(), DEFAULT_PRESETS[1].1);
+        assert_eq!(load_from_path(&path).active_preset, Some(1));
+
+        let oob_builtin = Settings {
+            prompt_presets: Vec::new(),
+            active_preset: Some(DEFAULT_PRESETS.len()),
+            ..Default::default()
+        };
+        assert_eq!(save_to_path(&path, &oob_builtin).unwrap().active_preset, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn font_scale_clamp_and_roundtrip() {
         assert_eq!(clamp_font_scale(f64::NAN), DEFAULT_FONT_SCALE);
         assert_eq!(clamp_font_scale(f64::INFINITY), DEFAULT_FONT_SCALE);
@@ -1617,5 +1762,53 @@ mod tests {
         fs::write(&path, r#"{"fontScale": 9.9}"#).unwrap();
         assert_eq!(load_from_path(&path).font_scale, MAX_FONT_SCALE);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_to_path_uses_path_specific_tmp_and_preserves_unrelated_settings_tmp() {
+        let dir = temp_dir("tmp-path-isolation");
+        let sentinel_tmp = dir.join("settings.json.tmp");
+        fs::write(&sentinel_tmp, "in-flight").unwrap();
+
+        let alt = dir.join("alt.json");
+        save_to_path(&alt, &Settings::default()).unwrap();
+        assert!(alt.exists());
+        assert!(!dir.join("alt.json.tmp").exists());
+        assert_eq!(fs::read_to_string(&sentinel_tmp).unwrap(), "in-flight");
+
+        let blocked = dir.join("blocked.json");
+        fs::create_dir(&blocked).unwrap();
+        assert!(save_to_path(&blocked, &Settings::default()).is_err());
+        assert!(!dir.join("blocked.json.tmp").exists());
+        assert_eq!(fs::read_to_string(&sentinel_tmp).unwrap(), "in-flight");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_settings_path_derives_distinct_names_and_handles_missing_file_name() {
+        let dir = Path::new("cfg");
+        let names = [
+            ("settings.json", "settings.json.tmp"),
+            ("alt.json", "alt.json.tmp"),
+            ("a.json", "a.json.tmp"),
+            ("a.bak", "a.bak.tmp"),
+            ("a", "a.tmp"),
+        ];
+        for (src, want) in names {
+            assert_eq!(temp_settings_path(&dir.join(src)), dir.join(want));
+        }
+        assert_eq!(
+            temp_settings_path(Path::new("profile.json")),
+            PathBuf::from("profile.json.tmp")
+        );
+        assert_eq!(
+            temp_settings_path(Path::new("")),
+            PathBuf::from("settings.json.tmp")
+        );
+        assert_eq!(
+            temp_settings_path(Path::new("..")),
+            PathBuf::from("..").join("settings.json.tmp")
+        );
     }
 }

@@ -16,10 +16,12 @@ pub struct HistoryEntry {
     pub doc: Arc<MarkdownDoc>,
     pub model: String,
     pub label: String,
+    pub capture_id: Option<u64>,
 }
 
 impl HistoryEntry {
     pub fn zeroize(mut self) -> bool {
+        self.capture_id = None;
         zeroize_string(&mut self.model);
         zeroize_string(&mut self.label);
         zeroize_arc_string(self.markdown)
@@ -128,6 +130,7 @@ pub enum UiEvent {
     StreamStarted {
         model: String,
         label: &'static str,
+        capture_id: Option<u64>,
     },
     StreamReasoning(usize),
     StreamDoc {
@@ -156,7 +159,8 @@ pub struct AppCore {
     pub model_pool: Mutex<ModelPool>,
     pub sync_gen: AtomicU64,
     pub has_api_key: AtomicBool,
-    pub last_capture: Mutex<Option<Arc<String>>>,
+    next_capture_id: AtomicU64,
+    pub last_request: Mutex<Option<LastRequest>>,
     pub history: Mutex<HistoryRing>,
 }
 
@@ -182,7 +186,8 @@ impl AppCore {
             model_pool: Mutex::new(ModelPool::default()),
             sync_gen: AtomicU64::new(0),
             has_api_key: AtomicBool::new(initial_has_key),
-            last_capture: Mutex::new(None),
+            next_capture_id: AtomicU64::new(0),
+            last_request: Mutex::new(None),
             history: Mutex::new(HistoryRing::default()),
         })
     }
@@ -214,12 +219,41 @@ impl AppCore {
             .unwrap_or_default()
     }
 
+    pub fn next_capture_id(&self) -> u64 {
+        self.next_capture_id.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub fn set_last_request(&self, req: LastRequest) {
+        let prev = self.last_request.lock().ok().and_then(|mut g| g.replace(req));
+        // Drop/zeroize outside mutex lock.
+        drop(prev);
+    }
+
+    pub fn clone_last_request(&self) -> Option<LastRequest> {
+        self.last_request.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn has_last_request(&self) -> bool {
+        self.last_request.lock().is_ok_and(|g| g.is_some())
+    }
+
+    pub fn last_request_capture_id(&self) -> Option<u64> {
+        self.last_request
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(LastRequest::capture_id))
+    }
+
+    pub fn capture_for_id(&self, expected_id: Option<u64>) -> Option<(u64, Arc<String>)> {
+        self.last_request
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|r| r.capture_if_matches(expected_id)))
+    }
+
     pub fn clear_capture_ram(&self) {
-        if let Ok(mut cap) = self.last_capture.lock() {
-            if let Some(buf) = cap.take() {
-                zeroize_arc_string(buf);
-            }
-        }
+        let prev = self.last_request.lock().ok().and_then(|mut g| g.take());
+        drop(prev);
         if let Ok(mut h) = self.history.lock() {
             h.clear_and_zeroize();
         }
@@ -255,6 +289,34 @@ impl Drop for ZeroizeString {
     }
 }
 
+pub struct ZeroizeBytes<B: AsMut<[u8]> = Vec<u8>>(pub B);
+
+impl<B: AsMut<[u8]>> ZeroizeBytes<B> {
+    pub fn new(bytes: B) -> Self {
+        Self(bytes)
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> AsRef<[u8]> for ZeroizeBytes<B> {
+    fn as_ref(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+
+impl<B: AsRef<[u8]> + AsMut<[u8]>> std::ops::Deref for ZeroizeBytes<B> {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        self.0.as_ref()
+    }
+}
+
+impl<B: AsMut<[u8]>> Drop for ZeroizeBytes<B> {
+    fn drop(&mut self) {
+        zeroize_bytes(self.0.as_mut());
+    }
+}
+
 pub fn zeroize_arc_string(buf: Arc<String>) -> bool {
     if let Ok(s) = Arc::try_unwrap(buf) {
         let mut bytes = s.into_bytes();
@@ -265,11 +327,83 @@ pub fn zeroize_arc_string(buf: Arc<String>) -> bool {
     }
 }
 
+#[derive(Clone)]
+pub struct ZeroizeArcString(Option<Arc<String>>);
+
+impl ZeroizeArcString {
+    pub fn new(arc: Arc<String>) -> Self {
+        Self(Some(arc))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.0.as_deref().map_or("", String::as_str)
+    }
+
+    pub fn clone_arc(&self) -> Option<Arc<String>> {
+        self.0.as_ref().map(Arc::clone)
+    }
+}
+
+impl Drop for ZeroizeArcString {
+    fn drop(&mut self) {
+        if let Some(arc) = self.0.take() {
+            zeroize_arc_string(arc);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub enum LastRequest {
+    Image {
+        capture_id: u64,
+        base64: ZeroizeArcString,
+    },
+    Text(ZeroizeArcString),
+    FollowUp {
+        capture_id: Option<u64>,
+        base64: Option<ZeroizeArcString>,
+        prev_answer: Option<ZeroizeArcString>,
+        prompt: ZeroizeArcString,
+    },
+}
+
+impl LastRequest {
+    pub fn capture_id(&self) -> Option<u64> {
+        match self {
+            Self::Image { capture_id, .. } => Some(*capture_id),
+            Self::Text(_) => None,
+            Self::FollowUp { capture_id, .. } => *capture_id,
+        }
+    }
+
+    pub fn capture_if_matches(&self, expected_id: Option<u64>) -> Option<(u64, Arc<String>)> {
+        let wanted = expected_id?;
+        match self {
+            Self::Image { capture_id, base64 } if *capture_id == wanted => {
+                Some((*capture_id, base64.clone_arc()?))
+            }
+            Self::FollowUp {
+                capture_id: Some(id),
+                base64: Some(base64),
+                ..
+            } if *id == wanted => Some((*id, base64.clone_arc()?)),
+            _ => None,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn entry(md: &str) -> (HistoryEntry, std::sync::Weak<String>) {
+        entry_with_capture(md, None)
+    }
+
+    fn entry_with_capture(
+        md: &str,
+        capture_id: Option<u64>,
+    ) -> (HistoryEntry, std::sync::Weak<String>) {
         let arc_md = Arc::new(md.to_string());
         let weak = Arc::downgrade(&arc_md);
         let e = HistoryEntry {
@@ -277,6 +411,7 @@ mod tests {
             doc: Arc::new(MarkdownDoc { blocks: Vec::new() }),
             model: "m-test".into(),
             label: "Capture".into(),
+            capture_id,
         };
         (e, weak)
     }
@@ -354,23 +489,110 @@ mod tests {
 
         let cap = Arc::new("secret-base64-image".to_string());
         let cap_weak = Arc::downgrade(&cap);
-        *core.last_capture.lock().unwrap() = Some(cap);
+        core.set_last_request(LastRequest::Image {
+            capture_id: 1,
+            base64: ZeroizeArcString::new(cap),
+        });
 
         let mut h_weaks = Vec::new();
         {
             let mut h = core.history.lock().unwrap();
             for i in 1..=3 {
-                let (e, w) = entry(&format!("hist-{i}"));
+                let (e, w) = entry_with_capture(&format!("hist-{i}"), Some(i));
                 h_weaks.push(w);
                 h.push(e);
             }
         }
 
         core.clear_capture_ram();
-        assert!(core.last_capture.lock().unwrap().is_none());
+        assert!(!core.has_last_request());
         assert!(core.history.lock().unwrap().is_empty());
         assert!(cap_weak.upgrade().is_none());
         assert!(h_weaks.iter().all(|w| w.upgrade().is_none()));
+    }
+
+    #[test]
+    fn last_request_zeroizes_on_replace_drop_and_clear() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let core = AppCore::new(rt.handle().clone(), Settings::default(), false);
+
+        let img = Arc::new("img-secret".to_string());
+        let img_w = Arc::downgrade(&img);
+        core.set_last_request(LastRequest::Image {
+            capture_id: core.next_capture_id(),
+            base64: ZeroizeArcString::new(img),
+        });
+
+        let txt = Arc::new("clip-secret".to_string());
+        let txt_w = Arc::downgrade(&txt);
+        core.set_last_request(LastRequest::Text(ZeroizeArcString::new(txt)));
+        assert!(img_w.upgrade().is_none());
+
+        let fu_img = Arc::new("fu-img-secret".to_string());
+        let fu_img_w = Arc::downgrade(&fu_img);
+        let fu_prev = Arc::new("fu-prev-secret".to_string());
+        let fu_prev_w = Arc::downgrade(&fu_prev);
+        let fu_prompt = Arc::new("fu-prompt-secret".to_string());
+        let fu_prompt_w = Arc::downgrade(&fu_prompt);
+        let req = LastRequest::FollowUp {
+            capture_id: Some(2),
+            base64: Some(ZeroizeArcString::new(fu_img)),
+            prev_answer: Some(ZeroizeArcString::new(fu_prev)),
+            prompt: ZeroizeArcString::new(fu_prompt),
+        };
+        core.set_last_request(req.clone());
+        assert!(txt_w.upgrade().is_none());
+        drop(req);
+        assert!(fu_img_w.upgrade().is_some());
+
+        core.clear_capture_ram();
+        assert!(fu_img_w.upgrade().is_none());
+        assert!(fu_prev_w.upgrade().is_none());
+        assert!(fu_prompt_w.upgrade().is_none());
+        assert!(!core.has_last_request());
+
+        let direct = Arc::new("direct-drop-secret".to_string());
+        let direct_w = Arc::downgrade(&direct);
+        drop(LastRequest::Text(ZeroizeArcString::new(direct)));
+        assert!(direct_w.upgrade().is_none());
+    }
+
+    #[test]
+    fn capture_for_id_matches_only_owning_capture() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let core = AppCore::new(rt.handle().clone(), Settings::default(), false);
+
+        let img = Arc::new("cap-2".to_string());
+        core.set_last_request(LastRequest::Image {
+            capture_id: 2,
+            base64: ZeroizeArcString::new(img),
+        });
+        assert_eq!(
+            core.capture_for_id(Some(2)).map(|(id, s)| (id, s.as_str().to_string())),
+            Some((2, "cap-2".into()))
+        );
+        assert!(core.capture_for_id(Some(1)).is_none());
+        assert!(core.capture_for_id(None).is_none());
+
+        let fu_img = Arc::new("cap-2-fu".to_string());
+        core.set_last_request(LastRequest::FollowUp {
+            capture_id: Some(2),
+            base64: Some(ZeroizeArcString::new(fu_img)),
+            prev_answer: Some(ZeroizeArcString::new(Arc::new("prev".into()))),
+            prompt: ZeroizeArcString::new(Arc::new("why".into())),
+        });
+        assert_eq!(
+            core.capture_for_id(Some(2)).map(|(id, s)| (id, s.as_str().to_string())),
+            Some((2, "cap-2-fu".into()))
+        );
+        assert!(core.capture_for_id(Some(1)).is_none());
+        assert!(core.capture_for_id(None).is_none());
+
+        core.set_last_request(LastRequest::Text(ZeroizeArcString::new(Arc::new(
+            "clipboard".into(),
+        ))));
+        assert!(core.capture_for_id(Some(2)).is_none());
+        assert!(core.capture_for_id(None).is_none());
     }
 
     #[test]
@@ -381,5 +603,19 @@ mod tests {
         assert!(z.as_str().is_empty());
         assert_eq!(z.0.capacity(), 0);
         drop(ZeroizeString::new(String::from("dropped-secret")));
+    }
+
+    #[test]
+    fn zeroize_bytes_guard_wipes_buffer_on_drop() {
+        let mut raw = b"secret-request-body".to_vec();
+        {
+            let guard = ZeroizeBytes::new(&mut raw[..]);
+            assert_eq!(guard.as_ref(), b"secret-request-body");
+            assert_eq!(&*guard, b"secret-request-body");
+        }
+        assert!(
+            raw.iter().all(|&b| b == 0),
+            "expected ZeroizeBytes to wipe buffer on drop, got: {raw:?}"
+        );
     }
 }

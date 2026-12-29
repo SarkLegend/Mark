@@ -677,5 +677,21 @@ mod tests {
             combo_from_vk(0x74, false, false, false, false).as_deref(),
             Some("F5")
         );
+        assert_eq!(
+            combo_from_vk(b'S' as u32, false, true, false, false).as_deref(),
+            Some("Alt+S")
+        );
+        assert_eq!(
+            combo_from_vk(b'S' as u32, false, true, true, false).as_deref(),
+            Some("Alt+Shift+S")
+        );
+        assert_eq!(
+            combo_from_vk(0x79, false, false, false, false).as_deref(),
+            Some("F10")
+        );
+        assert_eq!(
+            combo_from_vk(0x73, false, true, false, false).as_deref(),
+            Some("Alt+F4")
+        );
     }
 }

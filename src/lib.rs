@@ -48,7 +48,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_DPICHANGED,
     WM_GETMINMAXINFO, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_EX_LAYERED,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_SETCURSOR, WM_SIZE, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER,
+    WNDCLASSEXW, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -70,6 +71,14 @@ const WM_RBUTTONUP_TRAY: u32 = 0x0205;
 enum SliderKind {
     Opacity,
     FontScale,
+}
+
+fn should_capture_sys_key(view: ViewKind, form: Option<&SettingsFormState>) -> bool {
+    view == ViewKind::Settings && form.is_some_and(SettingsFormState::is_hotkey_focused)
+}
+
+fn should_ignore_char_modifiers(ctrl: bool, alt: bool) -> bool {
+    ctrl && !alt
 }
 
 fn is_pressable_button(id: &HitId) -> bool {
@@ -630,7 +639,7 @@ impl WindowApp {
         self.paint_now();
     }
 
-    fn retry_last_capture(&self) {
+    fn retry_last_request(&self) {
         let core = Arc::clone(&self.core);
         std::thread::spawn(move || ai::start_retry_stream(core));
     }
@@ -639,39 +648,20 @@ impl WindowApp {
         if self.ui.streaming || self.ui.followup.text.trim().is_empty() {
             return;
         }
-        let base64_jpeg = self
-            .core
-            .last_capture
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(Arc::clone));
-        let history_current_md = (base64_jpeg.is_none()
-            && !(self.ui.view() == ViewKind::Output && !self.ui.last_markdown.trim().is_empty()))
-            .then(|| {
-                self.core
-                    .history
-                    .lock()
-                    .ok()
-                    .and_then(|h| h.current().map(|e| e.markdown.as_str().to_string()))
-            })
-            .flatten();
-        let prev_answer = resolve_followup_prev_answer(
+        let Some((capture, prev_answer)) = resolve_followup_input(
+            &self.core,
             self.ui.view(),
             &self.ui.last_markdown,
-            base64_jpeg.is_some(),
-            history_current_md.as_deref(),
-        );
-        if base64_jpeg.is_none() && prev_answer.is_none() {
+            self.ui.current_capture_id,
+        ) else {
             return;
-        }
+        };
         let prompt = std::mem::take(&mut self.ui.followup.text);
         self.ui.followup.caret = 0;
         self.ui.followup.sel_anchor = None;
         self.ui.followup_focused = false;
         let core = Arc::clone(&self.core);
-        std::thread::spawn(move || {
-            ai::start_followup_stream(core, base64_jpeg, prev_answer, prompt)
-        });
+        std::thread::spawn(move || ai::start_followup_stream(core, capture, prev_answer, prompt));
         self.paint_now();
     }
 
@@ -696,6 +686,7 @@ impl WindowApp {
             doc: Arc::clone(doc),
             model: model.clone(),
             label: label.clone(),
+            capture_id: self.ui.current_capture_id,
         };
         if let Ok(mut h) = self.core.history.lock() {
             h.push(entry);
@@ -717,15 +708,17 @@ impl WindowApp {
                 Arc::clone(&entry.doc),
                 entry.model.clone(),
                 entry.label.clone(),
+                entry.capture_id,
                 h.len(),
                 h.cursor(),
             ))
         });
-        if let Some((md, doc, model, label, len, idx)) = snapshot {
+        if let Some((md, doc, model, label, capture_id, len, idx)) = snapshot {
             crate::core::zeroize_string(&mut self.ui.last_markdown);
             self.ui.last_markdown = md;
             self.ui.doc = Some(doc);
             self.ui.history_meta = Some((model, label));
+            self.ui.current_capture_id = capture_id;
             self.ui.history_len = len;
             self.ui.history_index = idx;
             self.ui.error = None;
@@ -746,14 +739,16 @@ impl WindowApp {
                 Arc::clone(&entry.doc),
                 entry.model.clone(),
                 entry.label.clone(),
+                entry.capture_id,
                 h.len(),
                 h.cursor(),
             ))
         });
-        if let Some((md, doc, model, label, len, idx)) = snapshot {
+        if let Some((md, doc, model, label, capture_id, len, idx)) = snapshot {
             self.ui.last_markdown = md;
             self.ui.doc = Some(doc);
             self.ui.history_meta = Some((model, label));
+            self.ui.current_capture_id = capture_id;
             self.ui.history_len = len;
             self.ui.history_index = idx;
         }
@@ -1218,15 +1213,20 @@ impl WindowApp {
                         need_paint = true;
                     }
                 }
-                UiEvent::StreamStarted { model, label } => {
+                UiEvent::StreamStarted {
+                    model,
+                    label,
+                    capture_id,
+                } => {
                     self.set_shortcuts_suspended(false);
                     self.ui.show_settings = false;
                     self.ui.header_models_open = false;
                     self.ui.followup_focused = false;
                     self.form = None;
                     self.ui.streaming = true;
-                    self.ui.has_capture =
-                        self.core.last_capture.lock().is_ok_and(|g| g.is_some());
+                    self.ui.has_retry = self.core.has_last_request();
+                    self.ui.current_capture_id = capture_id;
+                    self.ui.retry_capture_id = self.core.last_request_capture_id();
                     self.ui.reasoning_chars = 0;
                     self.ui.error = None;
                     crate::core::zeroize_string(&mut self.ui.last_markdown);
@@ -1265,6 +1265,8 @@ impl WindowApp {
                     self.ui.streaming = false;
                     self.ui.loading_started_at = None;
                     self.ui.error = Some(err);
+                    self.ui.has_retry = self.core.has_last_request();
+                    self.ui.retry_capture_id = self.core.last_request_capture_id();
                     self.sync_history_ui();
                     need_paint = true;
                 }
@@ -1430,7 +1432,9 @@ impl WindowApp {
             ShortcutAction::ToggleTray => {
                 let next = !self.tray.is_visible();
                 let _ = self.tray.set_visible(next);
-                self.core.tray_visible.store(next, Ordering::SeqCst);
+                self.core
+                    .tray_visible
+                    .store(self.tray.is_visible(), Ordering::SeqCst);
             }
             ShortcutAction::CopyAll => self.copy_last_answer(),
             ShortcutAction::AnalyzeClipboard => self.trigger_clipboard_analysis(),
@@ -1443,7 +1447,9 @@ impl WindowApp {
             IDM_TOGGLE_MODE => self.toggle_mode(),
             IDM_HIDE_TRAY => {
                 self.tray.hide();
-                self.core.tray_visible.store(false, Ordering::SeqCst);
+                self.core
+                    .tray_visible
+                    .store(self.tray.is_visible(), Ordering::SeqCst);
             }
             IDM_QUIT => unsafe {
                 let _ = DestroyWindow(self.hwnd);
@@ -1616,7 +1622,7 @@ impl WindowApp {
                 }
                 self.paint_now();
             }
-            HitId::Retry => self.retry_last_capture(),
+            HitId::Retry => self.retry_last_request(),
             HitId::HistoryPrev => self.navigate_history(-1),
             HitId::HistoryNext => self.navigate_history(1),
             HitId::FollowUpSend => self.submit_followup(),
@@ -2389,12 +2395,13 @@ impl WindowApp {
                     return;
                 }
                 b'X' => {
+                    let mut deleted = false;
                     let mut model_edited = false;
                     if let Some(f) = self.form.as_mut() {
-                        let deleted = if let Some(tf) = f.active_text_field_mut() {
-                            let s = tf.selected_text().to_string();
+                        deleted = if let Some(tf) = f.active_text_field_mut() {
+                            let s = tf.selected_text();
                             if !s.is_empty() && !tf.masked {
-                                let _ = stealth::copy_text_to_clipboard(&s);
+                                let _ = stealth::copy_text_to_clipboard(s);
                             }
                             tf.delete_selection()
                         } else {
@@ -2404,6 +2411,9 @@ impl WindowApp {
                             (_, model_edited) = f.on_text_field_edited(target, false);
                         }
                     }
+                    if deleted {
+                        self.caret_visible = true;
+                    }
                     if model_edited {
                         self.refresh_form_efforts(false, true);
                     }
@@ -2412,14 +2422,17 @@ impl WindowApp {
                 }
                 b'V' => {
                     if let Ok(clip) = stealth::read_text_from_clipboard() {
+                        let clip = crate::core::ZeroizeString::new(clip);
                         let mut sync_now = false;
                         let mut model_edited = false;
                         if let Some(f) = self.form.as_mut() {
                             if let Some(tf) = f.active_text_field_mut() {
-                                tf.insert_str(&clip);
+                                tf.insert_str(clip.as_str());
                             }
                             (sync_now, model_edited) = f.on_text_field_edited(target, true);
                         }
+                        drop(clip);
+                        self.caret_visible = true;
                         if sync_now {
                             self.sync_form_models(true);
                         } else if model_edited {
@@ -2473,7 +2486,10 @@ impl WindowApp {
     fn handle_char(&mut self, ch_u16: u16) {
         if self.ui.view() != ViewKind::Settings {
             if self.ui.show_followup() && self.ui.followup_focused {
-                if Self::key_down(VK_CONTROL.0 as i32) {
+                if should_ignore_char_modifiers(
+                    Self::key_down(VK_CONTROL.0 as i32),
+                    Self::key_down(VK_MENU.0 as i32),
+                ) {
                     return;
                 }
                 let Some(ch) = char::from_u32(ch_u16 as u32) else {
@@ -2499,7 +2515,10 @@ impl WindowApp {
         if matches!(target, FocusTarget::Hotkey(_)) {
             return;
         }
-        if Self::key_down(VK_CONTROL.0 as i32) {
+        if should_ignore_char_modifiers(
+            Self::key_down(VK_CONTROL.0 as i32),
+            Self::key_down(VK_MENU.0 as i32),
+        ) {
             return;
         }
         let Some(ch) = char::from_u32(ch_u16 as u32) else {
@@ -2568,6 +2587,36 @@ impl WindowApp {
     }
 }
 
+type FollowUpInput = (Option<(u64, Arc<String>)>, Option<String>);
+
+fn resolve_followup_input(
+    core: &AppCore,
+    view: ViewKind,
+    ui_last_md: &str,
+    current_capture_id: Option<u64>,
+) -> Option<FollowUpInput> {
+    let capture = core.capture_for_id(current_capture_id);
+    let history_current_md = (capture.is_none()
+        && !(view == ViewKind::Output && !ui_last_md.trim().is_empty()))
+        .then(|| {
+            core.history
+                .lock()
+                .ok()
+                .and_then(|h| h.current().map(|e| e.markdown.as_str().to_string()))
+        })
+        .flatten();
+    let prev_answer = resolve_followup_prev_answer(
+        view,
+        ui_last_md,
+        capture.is_some(),
+        history_current_md.as_deref(),
+    );
+    if capture.is_none() && prev_answer.is_none() {
+        return None;
+    }
+    Some((capture, prev_answer))
+}
+
 fn resolve_followup_prev_answer(
     view: ViewKind,
     ui_last_md: &str,
@@ -2631,6 +2680,9 @@ unsafe extern "system" fn wnd_proc(
 
     if msg == app.taskbar_created_msg && app.taskbar_created_msg != 0 {
         app.tray.recreate_if_visible();
+        app.core
+            .tray_visible
+            .store(app.tray.is_visible(), Ordering::SeqCst);
         return LRESULT(0);
     }
 
@@ -2898,6 +2950,21 @@ unsafe extern "system" fn wnd_proc(
             app.handle_char(wparam.0 as u16);
             LRESULT(0)
         }
+        WM_SYSKEYDOWN => {
+            if should_capture_sys_key(app.ui.view(), app.form.as_ref()) {
+                app.handle_key_down(wparam.0 as u32);
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_SYSCHAR => {
+            if should_capture_sys_key(app.ui.view(), app.form.as_ref()) {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
         WM_DESTROY => {
             if let Some(bounds) = current_window_bounds(hwnd) {
                 if let Ok(mut s) = app.core.settings.lock() {
@@ -3034,6 +3101,7 @@ pub fn run() {
         let renderer = Renderer::new().expect("Direct2D/DirectWrite init failed");
         let mut tray = TrayIcon::new(hwnd, hinstance);
         let _ = tray.show();
+        core.tray_visible.store(tray.is_visible(), Ordering::SeqCst);
 
         let (active_hk, startup_err) = hotkeys::register_shortcuts_startup(hwnd, &initial_hotkeys);
         if let Ok(mut g) = core.active_hotkeys.lock() {
@@ -3171,9 +3239,76 @@ mod tests {
     fn clear_capture_ram_zeroizes_and_empties_buffer() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let core = AppCore::new(rt.handle().clone(), settings::Settings::default(), false);
-        *core.last_capture.lock().unwrap() = Some(Arc::new("secret-base64-image".into()));
+        core.set_last_request(crate::core::LastRequest::Image {
+            capture_id: 1,
+            base64: crate::core::ZeroizeArcString::new(Arc::new("secret-base64-image".into())),
+        });
         core.clear_capture_ram();
-        assert!(core.last_capture.lock().unwrap().is_none());
+        assert!(!core.has_last_request());
+    }
+
+    #[test]
+    fn followup_after_history_back_never_attaches_newer_capture() {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let core = AppCore::new(rt.handle().clone(), settings::Settings::default(), false);
+        let cap_a = Arc::new("img-A".to_string());
+        core.set_last_request(crate::core::LastRequest::Image {
+            capture_id: 2,
+            base64: crate::core::ZeroizeArcString::new(Arc::clone(&cap_a)),
+        });
+
+        // Case 1: history back to clipboard Answer B (capture_id: None)
+        {
+            let mut h = core.history.lock().unwrap();
+            h.push(crate::core::HistoryEntry {
+                markdown: Arc::new("Answer B".into()),
+                doc: Arc::new(crate::markdown::MarkdownDoc { blocks: Vec::new() }),
+                model: "m".into(),
+                label: "Clipboard".into(),
+                capture_id: None,
+            });
+            h.push(crate::core::HistoryEntry {
+                markdown: Arc::new("Answer A".into()),
+                doc: Arc::new(crate::markdown::MarkdownDoc { blocks: Vec::new() }),
+                model: "m".into(),
+                label: "Capture".into(),
+                capture_id: Some(2),
+            });
+        }
+        let (cap, prev) =
+            resolve_followup_input(&core, ViewKind::Output, "Answer B", None).unwrap();
+        assert!(cap.is_none());
+        assert_eq!(prev.as_deref(), Some("Answer B"));
+
+        // Case 2: history back to older Capture B (capture_id: Some(1))
+        let (cap, prev) =
+            resolve_followup_input(&core, ViewKind::Output, "Older B", Some(1)).unwrap();
+        assert!(cap.is_none());
+        assert_eq!(prev.as_deref(), Some("Older B"));
+
+        // Case 3: follow-up on Answer A (capture_id: Some(2)) still attaches A
+        let (cap, prev) =
+            resolve_followup_input(&core, ViewKind::Output, "Answer A", Some(2)).unwrap();
+        assert_eq!(
+            cap.map(|(id, s)| (id, s.as_str().to_string())),
+            Some((2, "img-A".into()))
+        );
+        assert_eq!(prev.as_deref(), Some("Answer A"));
+
+        // Case 4: follow-up on A's follow-up answer still attaches A
+        core.set_last_request(crate::core::LastRequest::FollowUp {
+            capture_id: Some(2),
+            base64: Some(crate::core::ZeroizeArcString::new(cap_a)),
+            prev_answer: Some(crate::core::ZeroizeArcString::new(Arc::new("Answer A".into()))),
+            prompt: crate::core::ZeroizeArcString::new(Arc::new("detail".into())),
+        });
+        let (cap, prev) =
+            resolve_followup_input(&core, ViewKind::Output, "Follow-up answer", Some(2)).unwrap();
+        assert_eq!(
+            cap.map(|(id, s)| (id, s.as_str().to_string())),
+            Some((2, "img-A".into()))
+        );
+        assert_eq!(prev.as_deref(), Some("Follow-up answer"));
     }
 
     #[test]
@@ -3226,5 +3361,40 @@ mod tests {
             desired_timers(true, true, true, false, ViewKind::Output, false, true, false),
             (false, true, false)
         );
+    }
+
+    #[test]
+    fn should_capture_sys_key_only_when_recording_hotkey_in_settings() {
+        let s = settings::Settings::default();
+        let mut form = SettingsFormState::from_settings(&s, &s.hotkeys, String::new(), None);
+        form.focused = Some(FocusTarget::Hotkey(0));
+        assert!(should_capture_sys_key(ViewKind::Settings, Some(&form)));
+
+        for non_settings in [
+            ViewKind::Empty,
+            ViewKind::Output,
+            ViewKind::Loading,
+            ViewKind::Error,
+        ] {
+            assert!(
+                !should_capture_sys_key(non_settings, Some(&form)),
+                "must not capture sys key in {non_settings:?}"
+            );
+        }
+
+        form.focused = Some(FocusTarget::Model);
+        assert!(!should_capture_sys_key(ViewKind::Settings, Some(&form)));
+
+        form.focused = None;
+        assert!(!should_capture_sys_key(ViewKind::Settings, Some(&form)));
+        assert!(!should_capture_sys_key(ViewKind::Settings, None));
+    }
+
+    #[test]
+    fn should_ignore_char_modifiers_allows_altgr_and_blocks_ctrl_only() {
+        assert!(!should_ignore_char_modifiers(false, false));
+        assert!(should_ignore_char_modifiers(true, false));
+        assert!(!should_ignore_char_modifiers(false, true));
+        assert!(!should_ignore_char_modifiers(true, true));
     }
 }

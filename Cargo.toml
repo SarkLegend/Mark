@@ -1,6 +1,6 @@
 [package]
 name = "mark"
-version = "0.4.0"
+version = "0.4.1"
 description = "Portable Windows stealth AI overlay"
 authors = ["Mark"]
 repository = "https://github.com/SarkLegend/Mark"
@@ -17,6 +17,7 @@ embed-resource = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt"] }
+bytes = "1.7"
 reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
 xcap = "0.8"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }

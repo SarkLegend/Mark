@@ -1,6 +1,6 @@
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 use syntect::highlighting::{
@@ -226,6 +226,12 @@ pub fn normalize_latex_delimiters(input: &str) -> Cow<'_, str> {
             continue;
         }
 
+        if raw_line.trim().is_empty() {
+            inline_ticks = None;
+            out.push_str(raw_line);
+            continue;
+        }
+
         if inline_ticks.is_none() && leading_spaces <= 3 {
             if let Some((c, len)) = fence_marker(trimmed) {
                 let info = &trimmed[len..];
@@ -282,28 +288,285 @@ pub fn normalize_latex_delimiters(input: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-pub(crate) fn open_code_fence(md: &str) -> Option<(char, usize)> {
-    let mut open: Option<(char, usize)> = None;
-    for line in md.lines() {
-        let trimmed = line.trim_start_matches(' ');
-        if line.len() - trimmed.len() > 3 {
-            continue;
-        }
-        let Some((ch, len)) = fence_marker(trimmed) else {
-            continue;
-        };
-        let rest = &trimmed[len..];
-        match open {
-            Some((och, olen)) if ch == och && len >= olen && rest.trim().is_empty() => {
-                open = None;
-            }
-            None if ch != '`' || !rest.contains('`') => {
-                open = Some((ch, len));
-            }
-            _ => {}
+#[derive(Clone, Copy)]
+enum FenceContainer {
+    Quote,
+    List(usize),
+}
+
+#[derive(Clone, Copy)]
+struct LineCursor<'a> {
+    rest: &'a str,
+    col: usize,
+    virtual_spaces: usize,
+}
+
+impl<'a> LineCursor<'a> {
+    fn new(line: &'a str) -> Self {
+        Self {
+            rest: line.strip_suffix('\r').unwrap_or(line),
+            col: 0,
+            virtual_spaces: 0,
         }
     }
-    open
+
+    fn is_blank(&self) -> bool {
+        self.virtual_spaces == 0 && self.rest.bytes().all(|b| matches!(b, b' ' | b'\t'))
+    }
+
+    fn peek_spaces(&self) -> usize {
+        let mut spaces = self.virtual_spaces;
+        let mut col = self.col;
+        for b in self.rest.bytes() {
+            match b {
+                b' ' => {
+                    spaces += 1;
+                    col += 1;
+                }
+                b'\t' => {
+                    let step = 4 - (col % 4);
+                    spaces += step;
+                    col += step;
+                }
+                _ => break,
+            }
+        }
+        spaces
+    }
+
+    fn consume_cols(&mut self, mut n: usize) {
+        while n > 0 {
+            if self.virtual_spaces > 0 {
+                self.virtual_spaces -= 1;
+                self.col += 1;
+                n -= 1;
+                continue;
+            }
+            match self.rest.as_bytes().first().copied() {
+                Some(b' ') => {
+                    self.rest = &self.rest[1..];
+                    self.col += 1;
+                    n -= 1;
+                }
+                Some(b'\t') => {
+                    let step = 4 - (self.col % 4);
+                    self.rest = &self.rest[1..];
+                    if step <= n {
+                        self.col += step;
+                        n -= step;
+                    } else {
+                        self.col += n;
+                        self.virtual_spaces = step - n;
+                        n = 0;
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn consume_all_spaces(&mut self) {
+        self.col += self.virtual_spaces;
+        self.virtual_spaces = 0;
+        loop {
+            match self.rest.as_bytes().first().copied() {
+                Some(b' ') => {
+                    self.rest = &self.rest[1..];
+                    self.col += 1;
+                }
+                Some(b'\t') => {
+                    let step = 4 - (self.col % 4);
+                    self.rest = &self.rest[1..];
+                    self.col += step;
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn try_quote(&mut self) -> bool {
+        let indent = self.peek_spaces();
+        if indent > 3 {
+            return false;
+        }
+        let saved = *self;
+        self.consume_all_spaces();
+        if let Some(after) = self.rest.strip_prefix('>') {
+            self.rest = after;
+            self.col += 1;
+            if self.peek_spaces() > 0 {
+                self.consume_cols(1);
+            }
+            true
+        } else {
+            *self = saved;
+            false
+        }
+    }
+
+    fn try_list_marker(&mut self) -> Option<usize> {
+        let indent = self.peek_spaces();
+        if indent > 3 {
+            return None;
+        }
+        let saved = *self;
+        self.consume_all_spaces();
+        if is_thematic_break(self.rest) {
+            *self = saved;
+            return None;
+        }
+        let bytes = self.rest.as_bytes();
+        let marker_len = match bytes.first().copied() {
+            Some(b'-' | b'*' | b'+') => 1,
+            Some(b) if b.is_ascii_digit() => {
+                let digits = bytes
+                    .iter()
+                    .take_while(|c| c.is_ascii_digit())
+                    .count();
+                if digits == 0 || digits > 9 {
+                    0
+                } else if matches!(bytes.get(digits), Some(b'.' | b')')) {
+                    digits + 1
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        if marker_len == 0 {
+            *self = saved;
+            return None;
+        }
+        let after = &self.rest[marker_len..];
+        let valid_sep = after.is_empty() || matches!(after.as_bytes().first(), Some(b' ' | b'\t'));
+        if !valid_sep {
+            *self = saved;
+            return None;
+        }
+        self.rest = after;
+        self.col += marker_len;
+        let post_spaces = self.peek_spaces();
+        let content_pad = if self.is_blank() || post_spaces >= 5 {
+            1
+        } else {
+            post_spaces
+        };
+        if content_pad > 0 {
+            self.consume_cols(content_pad);
+        }
+        Some(indent + marker_len + content_pad)
+    }
+}
+
+fn is_thematic_break(trimmed: &str) -> bool {
+    let mut marker: Option<u8> = None;
+    let mut count = 0usize;
+    for b in trimmed.bytes() {
+        match b {
+            b' ' | b'\t' => {}
+            b'-' | b'*' | b'_' => match marker {
+                None => {
+                    marker = Some(b);
+                    count = 1;
+                }
+                Some(m) if m == b => count += 1,
+                Some(_) => return false,
+            },
+            _ => return false,
+        }
+    }
+    count >= 3
+}
+
+fn open_code_fence_detail(md: &str) -> Option<(char, usize, String)> {
+    let mut containers: Vec<FenceContainer> = Vec::new();
+    let mut open: Option<(char, usize, usize)> = None;
+
+    for line in md.lines() {
+        let mut cursor = LineCursor::new(line);
+        let mut matched = 0usize;
+        while matched < containers.len() {
+            let ok = match containers[matched] {
+                FenceContainer::Quote => cursor.try_quote(),
+                FenceContainer::List(indent) => {
+                    if cursor.is_blank() {
+                        true
+                    } else if cursor.peek_spaces() >= indent {
+                        cursor.consume_cols(indent);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if !ok {
+                break;
+            }
+            matched += 1;
+        }
+        containers.truncate(matched);
+        if open.is_some_and(|(_, _, depth)| depth > matched) {
+            open = None;
+        }
+
+        if let Some((och, olen, _)) = open {
+            if cursor.peek_spaces() <= 3 {
+                cursor.consume_all_spaces();
+                if let Some((ch, len)) = fence_marker(cursor.rest) {
+                    if ch == och && len >= olen && cursor.rest[len..].trim().is_empty() {
+                        open = None;
+                    }
+                }
+            }
+            continue;
+        }
+
+        loop {
+            if cursor.try_quote() {
+                containers.push(FenceContainer::Quote);
+            } else if let Some(indent) = cursor.try_list_marker() {
+                containers.push(FenceContainer::List(indent));
+            } else {
+                break;
+            }
+        }
+
+        if cursor.peek_spaces() <= 3 {
+            cursor.consume_all_spaces();
+            if let Some((ch, len)) = fence_marker(cursor.rest) {
+                let rest = &cursor.rest[len..];
+                if ch != '`' || !rest.contains('`') {
+                    open = Some((ch, len, containers.len()));
+                }
+            }
+        }
+    }
+
+    let (ch, len, depth) = open?;
+    let mut prefix = String::new();
+    for c in &containers[..depth] {
+        match *c {
+            FenceContainer::Quote => prefix.push_str("> "),
+            FenceContainer::List(indent) => {
+                for _ in 0..indent {
+                    prefix.push(' ');
+                }
+            }
+        }
+    }
+    Some((ch, len, prefix))
+}
+
+pub(crate) fn open_code_fence(md: &str) -> Option<(char, usize)> {
+    open_code_fence_detail(md).map(|(ch, len, _)| (ch, len))
+}
+
+pub(crate) fn open_code_fence_close_line(md: &str) -> Option<String> {
+    let (ch, len, mut prefix) = open_code_fence_detail(md)?;
+    for _ in 0..len {
+        prefix.push(ch);
+    }
+    Some(prefix)
 }
 
 // --- Pure-Rust TeX -> Unicode math formatter (Cambria Math) ---
@@ -480,6 +743,21 @@ fn read_braced_group(s: &str, pos: &mut usize) -> Option<String> {
         return None;
     }
     if bytes[*pos] != b'{' {
+        if bytes[*pos] == b'\\' {
+            let start = *pos;
+            *pos += 1;
+            if *pos < bytes.len() {
+                if bytes[*pos].is_ascii_alphabetic() {
+                    while *pos < bytes.len() && bytes[*pos].is_ascii_alphabetic() {
+                        *pos += 1;
+                    }
+                } else {
+                    let ch = s[*pos..].chars().next()?;
+                    *pos += ch.len_utf8();
+                }
+            }
+            return Some(s[start..*pos].to_string());
+        }
         let ch = s[*pos..].chars().next()?;
         *pos += ch.len_utf8();
         return Some(ch.to_string());
@@ -513,6 +791,8 @@ fn is_single_display_token(s: &str) -> bool {
     chars.next().is_some() && chars.next().is_none()
 }
 
+const MAX_LATEX_DEPTH: usize = 32;
+
 pub fn split_simple_fraction(tex: &str) -> Option<(String, String)> {
     let trimmed = tex.trim();
     let rest = trimmed
@@ -523,13 +803,23 @@ pub fn split_simple_fraction(tex: &str) -> Option<(String, String)> {
     let num = read_braced_group(rest, &mut pos)?;
     let den = read_braced_group(rest, &mut pos)?;
     if rest[pos..].trim().is_empty() {
-        Some((format_latex_pretty(&num), format_latex_pretty(&den)))
+        Some((
+            format_latex_pretty_inner(&num, 1),
+            format_latex_pretty_inner(&den, 1),
+        ))
     } else {
         None
     }
 }
 
 pub fn format_latex_pretty(tex: &str) -> String {
+    format_latex_pretty_inner(tex, 0)
+}
+
+fn format_latex_pretty_inner(tex: &str, depth: usize) -> String {
+    if depth >= MAX_LATEX_DEPTH {
+        return tex.to_string();
+    }
     let mut out = String::with_capacity(tex.len());
     let bytes = tex.as_bytes();
     let mut i = 0usize;
@@ -568,8 +858,8 @@ pub fn format_latex_pretty(tex: &str) -> String {
                         if let (Some(n), Some(d)) =
                             (read_braced_group(tex, &mut i), read_braced_group(tex, &mut i))
                         {
-                            let pn = format_latex_pretty(&n);
-                            let pd = format_latex_pretty(&d);
+                            let pn = format_latex_pretty_inner(&n, depth + 1);
+                            let pd = format_latex_pretty_inner(&d, depth + 1);
                             if is_single_display_token(&pn) && is_single_display_token(&pd) {
                                 out.push_str(&pn);
                                 out.push('/');
@@ -588,12 +878,15 @@ pub fn format_latex_pretty(tex: &str) -> String {
                         let mut root_idx = None;
                         if i < bytes.len() && bytes[i] == b'[' {
                             if let Some(end) = tex[i + 1..].find(']') {
-                                root_idx = Some(format_latex_pretty(&tex[i + 1..i + 1 + end]));
+                                root_idx = Some(format_latex_pretty_inner(
+                                    &tex[i + 1..i + 1 + end],
+                                    depth + 1,
+                                ));
                                 i += end + 2;
                             }
                         }
                         if let Some(rad) = read_braced_group(tex, &mut i) {
-                            let pr = format_latex_pretty(&rad);
+                            let pr = format_latex_pretty_inner(&rad, depth + 1);
                             if let Some(idx) = root_idx {
                                 let mapped: Option<String> =
                                     idx.chars().map(to_superscript_char).collect();
@@ -621,7 +914,7 @@ pub fn format_latex_pretty(tex: &str) -> String {
                             if matches!(cmd, "text" | "mathrm" | "operatorname" | "textbf") {
                                 out.push_str(&inner);
                             } else {
-                                out.push_str(&format_latex_pretty(&inner));
+                                out.push_str(&format_latex_pretty_inner(&inner, depth + 1));
                             }
                         }
                     }
@@ -654,7 +947,7 @@ pub fn format_latex_pretty(tex: &str) -> String {
                 let is_sup = bytes[i] == b'^';
                 i += 1;
                 if let Some(raw) = read_braced_group(tex, &mut i) {
-                    let pretty = format_latex_pretty(&raw);
+                    let pretty = format_latex_pretty_inner(&raw, depth + 1);
                     let mapped: Option<String> = pretty
                         .chars()
                         .map(|c| {
@@ -1064,15 +1357,17 @@ fn parse_markdown_impl(input: &str, mut cache: Option<&mut HighlightCache>) -> M
         && (normalized.contains("```") || normalized.contains("~~~"))
         && open_code_fence(&normalized).is_some();
 
-    let mut parser = Parser::new_ext(&normalized, options).peekable();
+    let mut parser = Parser::new_ext(&normalized, options);
+    let mut pending: VecDeque<Event<'_>> = VecDeque::new();
     let mut stack: Vec<Container> = vec![Container::Root(Vec::new())];
     let mut style = InlineStyle::default();
     let mut in_code_block = false;
+    let mut code_is_fenced = false;
     let mut code_lang = String::new();
     let mut code_buf = String::new();
     let mut code_block_idx: usize = 0;
 
-    while let Some(ev) = parser.next() {
+    while let Some(ev) = pending.pop_front().or_else(|| parser.next()) {
         if in_code_block {
             match ev {
                 Event::Text(t) | Event::Code(t) => code_buf.push_str(&t),
@@ -1080,7 +1375,26 @@ fn parse_markdown_impl(input: &str, mut cache: Option<&mut HighlightCache>) -> M
                 Event::End(TagEnd::CodeBlock) => {
                     in_code_block = false;
                     code_block_idx += 1;
-                    let cacheable = !(parser.peek().is_none() && has_unclosed_tail);
+                    let is_trailing_unclosed = if has_unclosed_tail && code_is_fenced {
+                        loop {
+                            match parser.next() {
+                                Some(
+                                    next_ev @ Event::End(
+                                        TagEnd::BlockQuote(_) | TagEnd::Item | TagEnd::List(_),
+                                    ),
+                                ) => pending.push_back(next_ev),
+                                Some(other) => {
+                                    pending.push_back(other);
+                                    break false;
+                                }
+                                None => break true,
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    code_is_fenced = false;
+                    let cacheable = !is_trailing_unclosed;
                     let lines = highlight_code_lines(
                         &code_lang,
                         &code_buf,
@@ -1182,6 +1496,7 @@ fn parse_markdown_impl(input: &str, mut cache: Option<&mut HighlightCache>) -> M
             }
             Event::Start(Tag::CodeBlock(kind)) => {
                 in_code_block = true;
+                code_is_fenced = matches!(kind, CodeBlockKind::Fenced(_));
                 code_buf.clear();
                 code_lang = match kind {
                     CodeBlockKind::Fenced(info) => {
@@ -1438,6 +1753,78 @@ mod tests {
     }
 
     #[test]
+    fn format_latex_pretty_handles_unbraced_control_sequences() {
+        assert_eq!(format_latex_pretty(r"x^\alpha"), "x^α");
+        assert_eq!(format_latex_pretty(r"x_\beta"), "x_β");
+        assert_eq!(format_latex_pretty(r"x^\alpha_2"), "x^α₂");
+        assert_eq!(format_latex_pretty(r"\frac\alpha\beta"), "α/β");
+        assert_eq!(format_latex_pretty(r"\frac\alpha{b}"), "α/b");
+        assert_eq!(format_latex_pretty(r"\frac{a}\beta"), "a/β");
+        assert_eq!(
+            split_simple_fraction(r"\frac\alpha\beta"),
+            Some(("α".into(), "β".into()))
+        );
+        assert_eq!(format_latex_pretty(r"\sqrt\pi"), "√π");
+        assert_eq!(format_latex_pretty(r"x^\{"), "x^{");
+        assert_eq!(format_latex_pretty(r"x^\}"), "x^}");
+        assert_eq!(format_latex_pretty(r"x^\%"), "x^%");
+        assert_eq!(format_latex_pretty(r"x^\unknown"), r"x^(\unknown)");
+        assert_eq!(format_latex_pretty("x^\\α"), "x^α");
+        assert_eq!(format_latex_pretty(r"x^\"), "x^()");
+
+        let mut nested_unbraced = r"\alpha".to_string();
+        for _ in 0..40 {
+            nested_unbraced = format!(r"\frac{{{nested_unbraced}}}{{\alpha}}");
+        }
+        assert!(format_latex_pretty(&nested_unbraced).contains(r"\alpha"));
+        let (num, den) =
+            split_simple_fraction(&nested_unbraced).expect("expected outer fraction");
+        assert_eq!(den, "α");
+        assert!(num.contains(r"\alpha"));
+    }
+
+    #[test]
+    fn format_latex_pretty_caps_recursion_depth() {
+        let mut nested_sqrt = r"\alpha".to_string();
+        for _ in 0..40 {
+            nested_sqrt = format!(r"\sqrt{{{nested_sqrt}}}");
+        }
+        let sqrt_out = format_latex_pretty(&nested_sqrt);
+        assert!(
+            sqrt_out.contains(r"\alpha"),
+            "expected recursion cap to leave inner \\alpha verbatim, got: {sqrt_out}"
+        );
+
+        let mut nested_frac = r"\alpha".to_string();
+        for _ in 0..40 {
+            nested_frac = format!(r"\frac{{{nested_frac}}}{{1}}");
+        }
+        let (num, den) = split_simple_fraction(&nested_frac).expect("expected outer fraction");
+        assert_eq!(den, "1");
+        assert!(
+            num.contains(r"\alpha"),
+            "expected split_simple_fraction to leave inner \\alpha verbatim, got: {num}"
+        );
+
+        let mut deep_frac = r"\alpha".to_string();
+        let mut deep_sqrt = r"\alpha".to_string();
+        let mut deep_sup = r"\alpha".to_string();
+        let mut deep_style = r"\alpha".to_string();
+        for _ in 0..250 {
+            deep_frac = format!(r"\frac{{{deep_frac}}}{{1}}");
+            deep_sqrt = format!(r"\sqrt{{{deep_sqrt}}}");
+            deep_sup = format!("x^{{{deep_sup}}}");
+            deep_style = format!(r"\mathit{{{deep_style}}}");
+        }
+        assert!(format_latex_pretty(&deep_frac).contains(r"\alpha"));
+        assert!(split_simple_fraction(&deep_frac).unwrap().0.contains(r"\alpha"));
+        assert!(format_latex_pretty(&deep_sqrt).contains(r"\alpha"));
+        assert!(format_latex_pretty(&deep_sup).contains(r"\alpha"));
+        assert!(format_latex_pretty(&deep_style).contains(r"\alpha"));
+        assert_eq!(format_latex_pretty(r"\sqrt[3]{x^2}"), "³√(x²)");
+    }
+
+    #[test]
     fn parses_code_block_table_list_and_blockquote() {
         let md = "# Title\n\n> note\n\n- [x] done\n- [ ] todo\n\n```rust\nfn main() { let x = 42; }\n```\n\n| A | B |\n|---|---|\n| 1 | 2 |\n";
         let doc = parse_markdown(md);
@@ -1469,6 +1856,15 @@ mod tests {
             normalize_latex_delimiters("plain **markdown** $x$"),
             Cow::Borrowed(_)
         ));
+    }
+
+    #[test]
+    fn normalize_latex_resets_unclosed_backtick_at_paragraph_break() {
+        let md = "unclosed `tick \\(a\\)\nstill same para \\(a2\\)\n\nNext \\(b\\) and \\[c\\]\n   \r\n```text\n\\(d\\)\n```\n\nAfter \\(e\\)";
+        assert_eq!(
+            normalize_latex_delimiters(md),
+            "unclosed `tick \\(a\\)\nstill same para \\(a2\\)\n\nNext $b$ and $$c$$\n   \r\n```text\n\\(d\\)\n```\n\nAfter $e$"
+        );
     }
 
     #[test]
@@ -1573,5 +1969,129 @@ mod tests {
             panic!("expected code blocks");
         };
         assert!(Arc::ptr_eq(l1, l2));
+    }
+
+    #[test]
+    fn open_code_fence_handles_blockquotes_and_lists() {
+        // Blockquotes.
+        assert_eq!(open_code_fence("> ```rust\n> let x = 1;"), Some(('`', 3)));
+        assert_eq!(open_code_fence("> ```rust\n> let x = 1;\n> ```"), None);
+        assert_eq!(open_code_fence("> ```rust\n> let x = 1;\n\noutside"), None);
+
+        // Nested blockquotes.
+        assert_eq!(open_code_fence(">> ~~~py\n>> x = 1"), Some(('~', 3)));
+        assert_eq!(open_code_fence(">> ~~~py\n>> x = 1\n>> ~~~"), None);
+        assert_eq!(open_code_fence(">> ~~~py\n>> x = 1\n> outer"), None);
+
+        // Bullet lists.
+        assert_eq!(open_code_fence("- ```python\n  x = 1"), Some(('`', 3)));
+        assert_eq!(open_code_fence("- ```python\n  x = 1\n  ```"), None);
+        assert_eq!(open_code_fence("- intro:\n\n  ```python\n  x = 1"), Some(('`', 3)));
+        assert_eq!(open_code_fence("- ```python\n  x = 1\n\noutside"), None);
+        assert_eq!(open_code_fence("- ```python\n  x = 1\n- next"), None);
+
+        // Ordered lists.
+        assert_eq!(open_code_fence("1. ```rust\n   let x = 1;"), Some(('`', 3)));
+        assert_eq!(open_code_fence("1. ```rust\n   let x = 1;\n   ```"), None);
+        assert_eq!(open_code_fence("10. intro\n    ```rust\n    let x = 1;"), Some(('`', 3)));
+        assert_eq!(
+            open_code_fence("10. intro\n    ```rust\n    let x = 1;\n    ```"),
+            None
+        );
+
+        // Combined blockquote + list.
+        assert_eq!(open_code_fence("> - ```rust\n>   let x = 1;"), Some(('`', 3)));
+        assert_eq!(open_code_fence("> - ```rust\n>   let x = 1;\n>   ```"), None);
+
+        // Indented code blocks and thematic breaks are not fences.
+        assert_eq!(open_code_fence("    ```rust\n    x"), None);
+        assert_eq!(open_code_fence("-     ```rust\n  x"), None);
+        assert_eq!(open_code_fence("* * *\n    ```rust\n    x"), None);
+    }
+
+    #[test]
+    fn highlight_cache_streams_nested_open_blocks_without_entry_bloat() {
+        // Unclosed blockquote-nested Rust block.
+        let mut lines: Vec<String> = Vec::with_capacity(40);
+        lines.push("pub fn nested_demo() -> usize {".into());
+        for i in 0..38 {
+            lines.push(format!("    let v{i} = {i}usize;"));
+        }
+        lines.push("    v0".into());
+
+        let mut cache = HighlightCache::default();
+        for end in (2..=lines.len()).step_by(2) {
+            let body = lines[..end]
+                .iter()
+                .map(|l| format!("> {l}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let md = format!("> ```rust\n{body}");
+            assert_eq!(
+                parse_markdown_with_cache(&md, &mut cache),
+                parse_markdown(&md),
+                "blockquote mismatch on end={end}"
+            );
+            assert_eq!(
+                cache.cached_blocks(),
+                0,
+                "expected no partial cache entries while streaming blockquote fence (end={end})"
+            );
+        }
+        assert!(
+            cache.lines_highlighted() <= 60,
+            "expected linear line highlighting (<=60), got {}",
+            cache.lines_highlighted()
+        );
+        let closed = format!(
+            "> ```rust\n{}\n> ```",
+            lines
+                .iter()
+                .map(|l| format!("> {l}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert_eq!(
+            parse_markdown_with_cache(&closed, &mut cache),
+            parse_markdown(&closed)
+        );
+        assert_eq!(cache.cached_blocks(), 1);
+
+        // Two-item list: item 1 closed Rust block, item 2 growing unclosed Python block.
+        let mut list_cache = HighlightCache::default();
+        let item1 = "- ```rust\n  let a = 1;\n  ```";
+        for end in 1..=10usize {
+            let py_lines = (0..end)
+                .map(|i| format!("  x_{i} = {i}"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let md = format!("{item1}\n- ```python\n{py_lines}");
+            assert_eq!(
+                parse_markdown_with_cache(&md, &mut list_cache),
+                parse_markdown(&md),
+                "list mismatch on end={end}"
+            );
+            assert_eq!(
+                list_cache.cached_blocks(),
+                1,
+                "expected only item 1 cached while streaming item 2 (end={end})"
+            );
+        }
+        assert!(list_cache.hits() > 0, "expected item 1 cache reuse");
+        assert!(
+            list_cache.lines_highlighted() <= 25,
+            "expected linear line highlighting (<=25), got {}",
+            list_cache.lines_highlighted()
+        );
+        let py_closed = (0..10)
+            .map(|i| format!("  x_{i} = {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let list_closed = format!("{item1}\n- ```python\n{py_closed}\n  ```");
+        assert_eq!(
+            parse_markdown_with_cache(&list_closed, &mut list_cache),
+            parse_markdown(&list_closed)
+        );
+        assert_eq!(list_cache.cached_blocks(), 2);
     }
 }

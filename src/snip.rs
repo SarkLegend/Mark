@@ -75,6 +75,10 @@ impl SnipGuard<'_> {
     pub fn is_current(&self) -> bool {
         self.gate.is_current(self.gen)
     }
+
+    pub fn generation(&self) -> u64 {
+        self.gen
+    }
 }
 
 impl Drop for SnipGuard<'_> {
@@ -93,6 +97,25 @@ pub fn begin_snip_session() -> u64 {
 
 pub fn is_snip_session_current(gen: u64) -> bool {
     SNIP_GATE.is_current(gen)
+}
+
+pub(crate) fn should_crop_snip(
+    guard: &SnipGuard<'_>,
+    selected: Option<(i32, i32, i32, i32)>,
+) -> Option<(i32, i32, i32, i32)> {
+    guard.is_current().then_some(selected).flatten()
+}
+
+pub(crate) fn take_encoded_snip_if_current(
+    gate: &SnipGate,
+    gen: u64,
+    mut encoded: crate::core::ZeroizeString,
+) -> Option<String> {
+    if gate.is_current(gen) {
+        Some(std::mem::take(&mut encoded.0))
+    } else {
+        None
+    }
 }
 
 pub fn cancel_active_snip() {
@@ -1102,7 +1125,8 @@ mod win {
             core.post_event(UiEvent::SnipEscape(false));
         }
 
-        let selected = state_box.selected.take();
+        let gen = guard.generation();
+        let selected = should_crop_snip(&guard, state_box.selected.take());
         let maybe_rgb = if let Some((x, y, w, h)) = selected {
             // Crop while bright_bmp is still alive, then release all GDI buffers and the snip gate before JPEG encoding.
             let bright_bgra =
@@ -1124,8 +1148,19 @@ mod win {
         drop(guard);
 
         if let Some(rgb) = maybe_rgb {
-            let b64 = capture::encode_snip_rgb_to_base64(rgb)?;
-            ai::start_stateless_stream(Arc::clone(core), Arc::new(b64));
+            let encoded = match capture::encode_snip_rgb_to_base64(rgb) {
+                Ok(b64) => crate::core::ZeroizeString::new(b64),
+                Err(err) => {
+                    return if is_snip_session_current(gen) {
+                        Err(err)
+                    } else {
+                        Ok(())
+                    };
+                }
+            };
+            if let Some(b64) = take_encoded_snip_if_current(&SNIP_GATE, gen, encoded) {
+                ai::start_stateless_stream(Arc::clone(core), Arc::new(b64));
+            }
         }
         Ok(())
     }
@@ -1353,5 +1388,43 @@ mod tests {
         // Full-cover hole yields zero strips; disjoint hole returns outer unchanged.
         assert!(subtract_rect(outer, outer).into_iter().all(|r| r.is_none()));
         assert_eq!(subtract_rect(outer, (200, 200, 250, 250)), [Some(outer), None, None, None]);
+    }
+
+    #[test]
+    fn snip_guard_generation_and_completion_helpers_reject_stale_sessions() {
+        let gate = SnipGate::new();
+        let g1 = gate.next_generation();
+        let guard = gate
+            .acquire_for_generation(g1, Duration::from_millis(50), || {})
+            .expect("acquires g1");
+        assert_eq!(guard.generation(), g1);
+
+        assert_eq!(
+            should_crop_snip(&guard, Some((10, 20, 100, 80))),
+            Some((10, 20, 100, 80))
+        );
+        assert_eq!(should_crop_snip(&guard, None), None);
+
+        let encoded = crate::core::ZeroizeString::new(String::from("data:image/png;base64,AAA"));
+        assert_eq!(
+            take_encoded_snip_if_current(&gate, g1, encoded),
+            Some(String::from("data:image/png;base64,AAA"))
+        );
+
+        gate.cancel();
+        assert_eq!(should_crop_snip(&guard, Some((10, 20, 100, 80))), None);
+        let stale_cancel = crate::core::ZeroizeString::new(String::from("data:image/png;base64,BBB"));
+        assert_eq!(take_encoded_snip_if_current(&gate, g1, stale_cancel), None);
+        drop(guard);
+
+        let g2 = gate.next_generation();
+        let guard2 = gate
+            .acquire_for_generation(g2, Duration::from_millis(50), || {})
+            .expect("acquires g2");
+        assert_eq!(guard2.generation(), g2);
+        let _g3 = gate.next_generation();
+        assert_eq!(should_crop_snip(&guard2, Some((0, 0, 50, 50))), None);
+        let stale_next = crate::core::ZeroizeString::new(String::from("data:image/png;base64,CCC"));
+        assert_eq!(take_encoded_snip_if_current(&gate, g2, stale_next), None);
     }
 }

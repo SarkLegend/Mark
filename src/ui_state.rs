@@ -17,7 +17,9 @@ pub enum ViewKind {
 pub struct UiState {
     pub show_settings: bool,
     pub streaming: bool,
-    pub has_capture: bool,
+    pub has_retry: bool,
+    pub current_capture_id: Option<u64>,
+    pub retry_capture_id: Option<u64>,
     pub reasoning_chars: usize,
     pub error: Option<String>,
     pub last_markdown: String,
@@ -47,7 +49,9 @@ impl Default for UiState {
         Self {
             show_settings: false,
             streaming: false,
-            has_capture: false,
+            has_retry: false,
+            current_capture_id: None,
+            retry_capture_id: None,
             reasoning_chars: 0,
             error: None,
             last_markdown: String::new(),
@@ -105,19 +109,27 @@ impl UiState {
         self.streaming
     }
 
+    fn is_viewing_older_history(&self) -> bool {
+        self.history_len > 0 && self.history_index.is_some_and(|i| i + 1 < self.history_len)
+    }
+
     pub fn show_retry(&self) -> bool {
-        !self.streaming && self.has_capture && self.view() == ViewKind::Output
+        !self.streaming
+            && self.has_retry
+            && self.view() == ViewKind::Output
+            && !self.is_viewing_older_history()
+            && self.current_capture_id == self.retry_capture_id
     }
 
     pub fn show_error_retry(&self) -> bool {
-        !self.streaming && self.has_capture && self.view() == ViewKind::Error
+        !self.streaming && self.has_retry && self.view() == ViewKind::Error
     }
 
     pub fn show_followup(&self) -> bool {
         self.interactive
             && !self.show_settings
             && !self.streaming
-            && (self.has_capture || self.has_output() || self.history_len > 0)
+            && (self.current_capture_id.is_some() || self.has_output() || self.history_len > 0)
     }
 
     pub fn show_history_nav(&self) -> bool {
@@ -169,7 +181,7 @@ impl UiState {
         match self.streaming_label.as_str() {
             "Clipboard" => "Analyzing clipboard…",
             "Follow-up" => "Answering follow-up…",
-            "Retry" => "Retrying capture…",
+            "Retry" => "Retrying request…",
             _ => "Analyzing screenshot…",
         }
     }
@@ -203,7 +215,9 @@ impl UiState {
 
     pub fn clear(&mut self) {
         self.streaming = false;
-        self.has_capture = false;
+        self.has_retry = false;
+        self.current_capture_id = None;
+        self.retry_capture_id = None;
         self.reasoning_chars = 0;
         self.error = None;
         self.copy_all_feedback = None;
@@ -234,6 +248,38 @@ pub fn format_thousands(n: usize) -> String {
         out.push(ch);
     }
     out
+}
+
+fn clean_insert_text(raw: &str, multiline: bool) -> Option<crate::core::ZeroizeString> {
+    if multiline {
+        if !raw.contains('\r') {
+            return None;
+        }
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            } else {
+                out.push(ch);
+            }
+        }
+        Some(crate::core::ZeroizeString::new(out))
+    } else {
+        if !raw.contains(['\r', '\n']) {
+            return None;
+        }
+        let mut out = String::with_capacity(raw.len());
+        for ch in raw.chars() {
+            if ch != '\r' && ch != '\n' {
+                out.push(ch);
+            }
+        }
+        Some(crate::core::ZeroizeString::new(out))
+    }
 }
 
 pub fn format_opacity_pct(opacity: f64) -> String {
@@ -430,16 +476,15 @@ impl TextFieldState {
     }
 
     pub fn insert_str(&mut self, raw: &str) {
-        let cleaned = if self.multiline {
-            raw.replace("\r\n", "\n").replace('\r', "\n")
-        } else {
-            raw.replace(['\r', '\n'], "")
-        };
+        let owned = clean_insert_text(raw, self.multiline);
+        let cleaned = owned
+            .as_ref()
+            .map_or(raw, crate::core::ZeroizeString::as_str);
         if cleaned.is_empty() && self.selection_range().is_none() {
             return;
         }
         self.delete_selection();
-        self.text.insert_str(self.caret, &cleaned);
+        self.text.insert_str(self.caret, cleaned);
         self.caret += cleaned.len();
     }
 
@@ -1026,7 +1071,9 @@ mod tests {
         assert!(!ui.show_stop());
 
         ui.streaming = true;
-        ui.has_capture = true;
+        ui.has_retry = true;
+        ui.current_capture_id = Some(1);
+        ui.retry_capture_id = Some(1);
         assert_eq!(ui.view(), ViewKind::Loading);
         assert!(ui.show_stop());
         assert!(!ui.show_clear());
@@ -1074,13 +1121,17 @@ mod tests {
     fn clear_wipes_capture_and_blocks_later_error_retry() {
         let mut ui = UiState {
             streaming: false,
-            has_capture: true,
+            has_retry: true,
+            current_capture_id: Some(3),
+            retry_capture_id: Some(3),
             reasoning_chars: 42,
             last_markdown: "answer".into(),
             ..Default::default()
         };
         ui.clear();
-        assert!(!ui.has_capture);
+        assert!(!ui.has_retry);
+        assert_eq!(ui.current_capture_id, None);
+        assert_eq!(ui.retry_capture_id, None);
         assert!(!ui.has_output());
         assert_eq!(ui.reasoning_chars, 0);
         assert!(ui.last_markdown.is_empty());
@@ -1088,6 +1139,61 @@ mod tests {
         ui.error = Some("later".into());
         assert!(!ui.show_retry());
         assert!(!ui.show_error_retry());
+    }
+
+    #[test]
+    fn retry_visibility_supports_text_and_followup_and_respects_capture_id_and_history() {
+        let output_doc = Arc::new(MarkdownDoc {
+            blocks: vec![Block::Paragraph {
+                runs: vec![InlineRun {
+                    text: "ok".into(),
+                    bold: false,
+                    italic: false,
+                    strike: false,
+                    code: false,
+                    math: false,
+                    link: None,
+                }],
+            }],
+        });
+
+        // Clipboard text Output -> Retry visible
+        let mut ui = UiState {
+            interactive: true,
+            has_retry: true,
+            current_capture_id: None,
+            retry_capture_id: None,
+            doc: Some(Arc::clone(&output_doc)),
+            ..Default::default()
+        };
+        assert!(ui.show_retry());
+
+        // Clipboard text Error with no history/output -> Retry visible, Follow-up hidden
+        ui.doc = None;
+        ui.error = Some("timeout".into());
+        assert!(ui.show_error_retry());
+        assert!(!ui.show_followup());
+
+        // Follow-up Output/Error (image-backed) -> Retry visible
+        ui.error = None;
+        ui.doc = Some(Arc::clone(&output_doc));
+        ui.current_capture_id = Some(5);
+        ui.retry_capture_id = Some(5);
+        assert!(ui.show_retry());
+        ui.error = Some("boom".into());
+        assert!(ui.show_error_retry());
+
+        // Viewing older history entry -> Retry hidden
+        ui.error = None;
+        ui.history_len = 2;
+        ui.history_index = Some(0);
+        assert!(!ui.show_retry());
+
+        // Dismissed error showing older Capture A while retry is text-only (None) -> Retry hidden
+        ui.history_index = Some(1);
+        ui.current_capture_id = Some(1);
+        ui.retry_capture_id = None;
+        assert!(!ui.show_retry());
     }
 
     #[test]
@@ -1216,7 +1322,7 @@ mod tests {
         let mut ui = UiState::default();
         assert!(!ui.show_followup());
 
-        ui.has_capture = true;
+        ui.current_capture_id = Some(1);
         assert!(!ui.show_followup()); // Stealth mode
 
         ui.interactive = true;
@@ -1230,7 +1336,7 @@ mod tests {
         assert!(!ui.show_followup());
 
         ui.show_settings = false;
-        ui.has_capture = false;
+        ui.current_capture_id = None;
         assert!(!ui.show_followup());
 
         ui.history_len = 1;
@@ -1366,7 +1472,7 @@ mod tests {
         ui.streaming_label = "Follow-up".into();
         assert_eq!(ui.loading_title(), "Answering follow-up…");
         ui.streaming_label = "Retry".into();
-        assert_eq!(ui.loading_title(), "Retrying capture…");
+        assert_eq!(ui.loading_title(), "Retrying request…");
 
         ui.streaming = true;
         ui.loading_started_at = Some(Instant::now());
@@ -1418,5 +1524,44 @@ mod tests {
 
         assert_eq!(form.on_text_field_edited(FocusTarget::ApiKey, true), (true, false));
         assert!(form.api_key_dirty);
+    }
+
+    #[test]
+    fn clean_insert_text_avoids_alloc_on_clean_input_and_normalizes_newlines() {
+        assert!(clean_insert_text("plain key", false).is_none());
+        assert!(clean_insert_text("line1\nline2", true).is_none());
+
+        let single = clean_insert_text("sk-\r\nabc\rdef\n", false).expect("strips newlines");
+        assert_eq!(single.as_str(), "sk-abcdef");
+
+        let multi = clean_insert_text("a\r\nb\rc\r\r\nd", true).expect("normalizes CR");
+        assert_eq!(multi.as_str(), "a\nb\nc\n\nd");
+    }
+
+    #[test]
+    fn insert_str_strips_newlines_and_replaces_selection_safely() {
+        let mut masked = TextFieldState::new("old-secret", false, true);
+        masked.select_all();
+        masked.insert_str("sk-\r\nnew\n");
+        assert_eq!(masked.text, "sk-new");
+        assert_eq!(masked.caret, 6);
+        assert!(masked.selection_range().is_none());
+
+        // Newline-only paste with active selection clears the selection.
+        masked.select_all();
+        masked.insert_str("\r\n");
+        assert_eq!(masked.text, "");
+        assert_eq!(masked.caret, 0);
+
+        // Newline-only paste without selection is a no-op.
+        masked.set_text("keep");
+        masked.insert_str("\r\n");
+        assert_eq!(masked.text, "keep");
+        assert_eq!(masked.caret, 4);
+
+        let mut multi = TextFieldState::new("x", true, false);
+        multi.insert_str("\r\na\rb\r\r\nc");
+        assert_eq!(multi.text, "x\na\nb\n\nc");
+        assert_eq!(multi.caret, multi.text.len());
     }
 }

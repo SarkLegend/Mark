@@ -1,4 +1,4 @@
-use crate::core::{zeroize_arc_string, zeroize_string, AppCore, UiEvent};
+use crate::core::{zeroize_string, AppCore, LastRequest, UiEvent, ZeroizeArcString};
 use crate::settings::{get_api_key_for_provider, provider_display_name, Settings};
 use serde::Serialize;
 use serde_json::Value;
@@ -12,6 +12,7 @@ const EMPTY_RESPONSE_ERR: &str = "Model returned an empty answer. It may not acc
 pub(crate) const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 const SSE_BUF_SHRINK_CAP: usize = 16 * 1024;
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_MODELS_BODY_BYTES: usize = 2 * 1024 * 1024;
 const LINE_OVERFLOW_ERR: &str = "Stream line exceeded 1 MiB safety limit";
 const RENDER_MIN: Duration = Duration::from_millis(40);
 const RENDER_MAX: Duration = Duration::from_millis(250);
@@ -295,43 +296,63 @@ pub fn prepare_stream_endpoint(settings: &Settings) -> Result<String, String> {
     Ok(format!("{valid_url}/chat/completions"))
 }
 
-pub fn start_stateless_stream(core: Arc<AppCore>, base64_jpeg: Arc<String>) {
-    if let Ok(mut g) = core.last_capture.lock() {
-        if let Some(prev) = g.replace(Arc::clone(&base64_jpeg)) {
-            zeroize_arc_string(prev);
+fn last_request_user_input(req: &LastRequest) -> (Option<u64>, UserInput<'_>) {
+    match req {
+        LastRequest::Image { capture_id, base64 } => {
+            (Some(*capture_id), UserInput::Image(base64.as_str()))
         }
+        LastRequest::Text(text) => (None, UserInput::Text(text.as_str())),
+        LastRequest::FollowUp {
+            capture_id,
+            base64,
+            prev_answer,
+            prompt,
+        } => (
+            *capture_id,
+            UserInput::FollowUp {
+                base64_jpeg: base64.as_ref().map(ZeroizeArcString::as_str),
+                prev_answer: prev_answer.as_ref().map(ZeroizeArcString::as_str),
+                prompt: prompt.as_str(),
+            },
+        ),
     }
-    start_stream(core, UserInput::Image(&base64_jpeg), "Capture");
+}
+
+pub fn start_stateless_stream(core: Arc<AppCore>, base64_jpeg: Arc<String>) {
+    let capture_id = core.next_capture_id();
+    core.set_last_request(LastRequest::Image {
+        capture_id,
+        base64: ZeroizeArcString::new(Arc::clone(&base64_jpeg)),
+    });
+    start_stream(
+        core,
+        UserInput::Image(&base64_jpeg),
+        "Capture",
+        Some(capture_id),
+    );
     drop(base64_jpeg);
 }
 
-pub fn start_text_stream(core: Arc<AppCore>, mut text: String) {
-    // Clear any prior screenshot so Retry won't re-send an unrelated image.
-    if let Ok(mut g) = core.last_capture.lock() {
-        if let Some(prev) = g.take() {
-            zeroize_arc_string(prev);
-        }
-    }
-    start_stream(core, UserInput::Text(&text), "Clipboard");
-    zeroize_string(&mut text);
+pub fn start_text_stream(core: Arc<AppCore>, text: String) {
+    let text = ZeroizeArcString::new(Arc::new(text));
+    // Replace any prior screenshot/request so Retry replays this clipboard text.
+    core.set_last_request(LastRequest::Text(text.clone()));
+    start_stream(core, UserInput::Text(text.as_str()), "Clipboard", None);
+    drop(text);
 }
 
 pub fn start_retry_stream(core: Arc<AppCore>) {
-    let maybe_b64 = core
-        .last_capture
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(Arc::clone));
-    let Some(b64) = maybe_b64 else {
+    let Some(req) = core.clone_last_request() else {
         return;
     };
-    start_stream(core, UserInput::Image(&b64), "Retry");
-    drop(b64);
+    let (capture_id, input) = last_request_user_input(&req);
+    start_stream(core, input, "Retry", capture_id);
+    drop(req);
 }
 
 pub fn start_followup_stream(
     core: Arc<AppCore>,
-    base64_jpeg: Option<Arc<String>>,
+    capture: Option<(u64, Arc<String>)>,
     mut prev_answer: Option<String>,
     mut prompt: String,
 ) {
@@ -341,23 +362,39 @@ pub fn start_followup_stream(
             zeroize_string(prev);
         }
         zeroize_string(&mut prompt);
-        drop(base64_jpeg);
+        drop(capture);
         return;
     }
-    let input = UserInput::FollowUp {
-        base64_jpeg: base64_jpeg.as_deref().map(String::as_str),
-        prev_answer: prev_answer.as_deref(),
-        prompt: trimmed,
+    let trimmed_prompt = if trimmed.len() == prompt.len() {
+        std::mem::take(&mut prompt)
+    } else {
+        let s = trimmed.to_string();
+        zeroize_string(&mut prompt);
+        s
     };
-    start_stream(core, input, "Follow-up");
-    drop(base64_jpeg);
-    if let Some(ref mut prev) = prev_answer {
-        zeroize_string(prev);
-    }
-    zeroize_string(&mut prompt);
+    let (capture_id, base64) = match capture {
+        Some((id, arc)) => (Some(id), Some(ZeroizeArcString::new(arc))),
+        None => (None, None),
+    };
+    let prev = prev_answer.map(|s| ZeroizeArcString::new(Arc::new(s)));
+    let req = LastRequest::FollowUp {
+        capture_id,
+        base64,
+        prev_answer: prev,
+        prompt: ZeroizeArcString::new(Arc::new(trimmed_prompt)),
+    };
+    core.set_last_request(req.clone());
+    let (cid, input) = last_request_user_input(&req);
+    start_stream(core, input, "Follow-up", cid);
+    drop(req);
 }
 
-fn start_stream(core: Arc<AppCore>, input: UserInput<'_>, label: &'static str) {
+fn start_stream(
+    core: Arc<AppCore>,
+    input: UserInput<'_>,
+    label: &'static str,
+    capture_id: Option<u64>,
+) {
     let my_gen = core.stream_gen.fetch_add(1, Ordering::SeqCst) + 1;
     if let Ok(mut guard) = core.active_stream.lock() {
         if let Some(prev) = guard.take() {
@@ -375,6 +412,7 @@ fn start_stream(core: Arc<AppCore>, input: UserInput<'_>, label: &'static str) {
     core.post_event(UiEvent::StreamStarted {
         model: settings.model.trim().to_string(),
         label,
+        capture_id,
     });
 
     let endpoint_url = match prepare_stream_endpoint(&settings) {
@@ -510,10 +548,29 @@ struct ChatRequest<'a> {
     reasoning_effort: Option<&'a str>,
 }
 
+#[derive(Default)]
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.checked_add(buf.len()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "chat request size overflow",
+            )
+        })?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn serialize_chat_request_bytes(
     settings: &Settings,
     input: UserInput<'_>,
-) -> Result<Vec<u8>, String> {
+) -> Result<crate::core::ZeroizeBytes, String> {
     let effort = crate::settings::normalize_reasoning_effort(&settings.reasoning_effort);
     let system_prompt = settings.active_system_prompt();
     let mut messages = Vec::with_capacity(4);
@@ -521,7 +578,7 @@ pub fn serialize_chat_request_bytes(
         role: "system",
         content: system_prompt,
     });
-    let input_len = match input {
+    match input {
         UserInput::Image(base64_jpeg) => {
             messages.push(ChatMessage::User {
                 role: "user",
@@ -536,14 +593,12 @@ pub fn serialize_chat_request_bytes(
                     },
                 ],
             });
-            base64_jpeg.len()
         }
         UserInput::Text(text) => {
             messages.push(ChatMessage::Plain {
                 role: "user",
                 content: text,
             });
-            text.len()
         }
         UserInput::FollowUp {
             base64_jpeg,
@@ -572,7 +627,6 @@ pub fn serialize_chat_request_bytes(
                         role: "user",
                         content: prompt,
                     });
-                    b64.len() + ans.len() + prompt.len()
                 }
                 (Some(b64), None) => {
                     messages.push(ChatMessage::User {
@@ -584,7 +638,6 @@ pub fn serialize_chat_request_bytes(
                             },
                         ],
                     });
-                    b64.len() + prompt.len()
                 }
                 (None, Some(ans)) => {
                     messages.push(ChatMessage::Plain {
@@ -599,18 +652,16 @@ pub fn serialize_chat_request_bytes(
                         role: "user",
                         content: prompt,
                     });
-                    ans.len() + prompt.len()
                 }
                 (None, None) => {
                     messages.push(ChatMessage::Plain {
                         role: "user",
                         content: prompt,
                     });
-                    prompt.len()
                 }
             }
         }
-    };
+    }
     let req = ChatRequest {
         model: settings.model.trim(),
         stream: true,
@@ -618,9 +669,16 @@ pub fn serialize_chat_request_bytes(
         reasoning_effort: (effort != crate::settings::DEFAULT_REASONING_EFFORT)
             .then_some(effort.as_str()),
     };
-    let mut buf = Vec::with_capacity(input_len + system_prompt.len() + 320);
-    serde_json::to_writer(&mut buf, &req)
+    let mut counter = CountingWriter::default();
+    serde_json::to_writer(&mut counter, &req)
+        .map_err(|e| format!("failed to measure chat request: {e}"))?;
+    let mut raw = Vec::new();
+    raw.try_reserve_exact(counter.0)
+        .map_err(|e| format!("failed to allocate chat request buffer: {e}"))?;
+    let mut buf = crate::core::ZeroizeBytes::new(raw);
+    serde_json::to_writer(&mut buf.0, &req)
         .map_err(|e| format!("failed to serialize chat request: {e}"))?;
+    debug_assert_eq!(buf.0.len(), counter.0);
     Ok(buf)
 }
 
@@ -793,20 +851,114 @@ pub fn parse_models_response(val: &Value) -> ProviderModelsInfo {
     info
 }
 
-async fn read_bounded_error_body(mut resp: reqwest::Response) -> String {
-    let mut buf = Vec::new();
-    while let Ok(Some(chunk)) = resp.chunk().await {
-        let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
-        }
-        let take = chunk.len().min(remaining);
-        buf.extend_from_slice(&chunk[..take]);
-        if buf.len() >= MAX_ERROR_BODY_BYTES {
-            break;
+fn format_body_limit_error(limit_bytes: usize) -> String {
+    if limit_bytes.is_multiple_of(1024 * 1024) {
+        format!("response exceeded {} MiB limit", limit_bytes / (1024 * 1024))
+    } else if limit_bytes.is_multiple_of(1024) {
+        format!("response exceeded {} KiB limit", limit_bytes / 1024)
+    } else {
+        format!("response exceeded {limit_bytes} byte limit")
+    }
+}
+
+fn check_body_limit(content_length: Option<u64>, max_bytes: usize) -> Result<(), String> {
+    if content_length.is_some_and(|len| len > max_bytes as u64) {
+        return Err(format_body_limit_error(max_bytes));
+    }
+    Ok(())
+}
+
+struct BoundedBodyBuf {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    truncate_on_limit: bool,
+}
+
+impl BoundedBodyBuf {
+    fn new(max_bytes: usize, truncate_on_limit: bool) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+            truncate_on_limit,
         }
     }
-    String::from_utf8_lossy(&buf).into_owned()
+
+    fn push(&mut self, chunk: &[u8]) -> Result<bool, String> {
+        let remaining = self.max_bytes.saturating_sub(self.buf.len());
+        if self.truncate_on_limit {
+            if remaining == 0 {
+                return Ok(true);
+            }
+            let take = chunk.len().min(remaining);
+            self.buf.extend_from_slice(&chunk[..take]);
+            return Ok(self.buf.len() >= self.max_bytes);
+        }
+        if chunk.len() > remaining {
+            return Err(format_body_limit_error(self.max_bytes));
+        }
+        self.buf.extend_from_slice(chunk);
+        Ok(false)
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+async fn read_bounded_body(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    truncate_on_limit: bool,
+) -> Result<Vec<u8>, String> {
+    if !truncate_on_limit {
+        check_body_limit(resp.content_length(), max_bytes)?;
+    }
+    let mut acc = BoundedBodyBuf::new(max_bytes, truncate_on_limit);
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if acc.push(&chunk)? {
+                    break;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                if truncate_on_limit {
+                    break;
+                }
+                return Err(e.to_string());
+            }
+        }
+    }
+    Ok(acc.into_bytes())
+}
+
+async fn read_bounded_error_body(resp: reqwest::Response) -> String {
+    let bytes = read_bounded_body(resp, MAX_ERROR_BODY_BYTES, true)
+        .await
+        .unwrap_or_default();
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+async fn read_http_error(resp: reqwest::Response) -> String {
+    let status = resp.status();
+    let retry_after = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let maintenance_header = resp
+        .headers()
+        .get("x-coarena-maintenance")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body = read_bounded_error_body(resp).await;
+    format_http_error(
+        status.as_u16(),
+        retry_after.as_deref(),
+        maintenance_header.as_deref(),
+        &body,
+    )
 }
 
 pub async fn fetch_provider_models(
@@ -826,29 +978,11 @@ pub async fn fetch_provider_models(
         .await
         .map_err(|e| format_reqwest_error(&e))?;
 
-    let status = resp.status();
-    if !status.is_success() {
-        let retry_after = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let maintenance_header = resp
-            .headers()
-            .get("x-coarena-maintenance")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let body = read_bounded_error_body(resp).await;
-        return Err(format_http_error(
-            status.as_u16(),
-            retry_after.as_deref(),
-            maintenance_header.as_deref(),
-            &body,
-        ));
+    if !resp.status().is_success() {
+        return Err(read_http_error(resp).await);
     }
 
-    let bytes = resp
-        .bytes()
+    let bytes = read_bounded_body(resp, MAX_MODELS_BODY_BYTES, false)
         .await
         .map_err(|e| format!("failed to read /models response: {e}"))?;
     let val: Value = serde_json::from_slice(&bytes)
@@ -920,11 +1054,26 @@ fn finish_interrupted(
 }
 
 fn interrupted_markdown(full_md: &str, err: &str) -> String {
-    let close = match crate::markdown::open_code_fence(full_md) {
-        Some((ch, len)) => format!("\n{}", ch.to_string().repeat(len)),
+    let close = match crate::markdown::open_code_fence_close_line(full_md) {
+        Some(line) if full_md.ends_with('\n') => line,
+        Some(line) => format!("\n{line}"),
         None => String::new(),
     };
     format!("{full_md}{close}\n\n---\n\n> **Stream interrupted:** {err}")
+}
+
+fn zeroizing_body_bytes<B>(bytes: crate::core::ZeroizeBytes<B>) -> bytes::Bytes
+where
+    B: AsRef<[u8]> + AsMut<[u8]> + Send + 'static,
+{
+    bytes::Bytes::from_owner(bytes)
+}
+
+fn zeroizing_body<B>(bytes: crate::core::ZeroizeBytes<B>) -> reqwest::Body
+where
+    B: AsRef<[u8]> + AsMut<[u8]> + Send + 'static,
+{
+    reqwest::Body::from(zeroizing_body_bytes(bytes))
 }
 
 async fn stream_request(
@@ -932,7 +1081,7 @@ async fn stream_request(
     my_gen: u64,
     endpoint_url: &str,
     api_key: crate::core::ZeroizeString,
-    body_bytes: Vec<u8>,
+    body_bytes: crate::core::ZeroizeBytes,
 ) -> Result<(), String> {
     let client = stream_http_client()?;
 
@@ -940,7 +1089,7 @@ async fn stream_request(
         .post(endpoint_url)
         .bearer_auth(api_key.as_str())
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(body_bytes);
+        .body(zeroizing_body(body_bytes));
     drop(api_key);
 
     let mut resp = req
@@ -948,25 +1097,8 @@ async fn stream_request(
         .await
         .map_err(|e| format_reqwest_error(&e))?;
 
-    let status = resp.status();
-    if !status.is_success() {
-        let retry_after = resp
-            .headers()
-            .get("retry-after")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let maintenance_header = resp
-            .headers()
-            .get("x-coarena-maintenance")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let body = read_bounded_error_body(resp).await;
-        return Err(format_http_error(
-            status.as_u16(),
-            retry_after.as_deref(),
-            maintenance_header.as_deref(),
-            &body,
-        ));
+    if !resp.status().is_success() {
+        return Err(read_http_error(resp).await);
     }
 
     let mut parser = SseByteParser::default();
@@ -1372,6 +1504,46 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_markdown_closes_nested_fences_without_swallowing_notice() {
+        for (md, expected_close) in [
+            ("> ```rust\n> let x = 1;", "\n> ```"),
+            ("> ```rust\n> let x = 1;\n", "> ```"),
+            ("- ```python\n  x = 1", "\n  ```"),
+            ("> - ```rust\n>   let x = 1;", "\n>   ```"),
+        ] {
+            let out = interrupted_markdown(md, "boom");
+            assert_eq!(
+                out,
+                format!("{md}{expected_close}\n\n---\n\n> **Stream interrupted:** boom"),
+                "unexpected close line for {md:?}"
+            );
+            let doc = crate::markdown::parse_markdown(&out);
+            assert!(
+                doc.blocks
+                    .iter()
+                    .any(|b| matches!(b, crate::markdown::Block::ThematicBreak)),
+                "expected ThematicBreak in parsed output for {md:?}, got {out:?} -> {doc:?}"
+            );
+            let Some(crate::markdown::Block::BlockQuote { blocks }) = doc.blocks.last() else {
+                panic!("expected trailing BlockQuote notice for {md:?}, got {out:?} -> {doc:?}");
+            };
+            let text: String = blocks
+                .iter()
+                .filter_map(|b| match b {
+                    crate::markdown::Block::Paragraph { runs } => {
+                        Some(runs.iter().map(|r| r.text.as_str()).collect::<String>())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                text.contains("Stream interrupted:") && text.contains("boom"),
+                "expected notice text for {md:?}, got {text:?}"
+            );
+        }
+    }
+
+    #[test]
     fn sse_parser_surfaces_reasoning_deltas() {
         assert_eq!(
             parse_sse_line(br#"data: {"choices":[{"delta":{"reasoning_content":"h\u00e9llo"}}]}"#),
@@ -1584,6 +1756,80 @@ mod tests {
     }
 
     #[test]
+    fn serialize_chat_request_bytes_never_reallocates_on_escaped_or_long_payloads() {
+        let model = "m".repeat(512);
+        let sys = "\"\\\n\t\x01".repeat(200);
+        let s = Settings {
+            model: model.clone(),
+            reasoning_effort: "high".into(),
+            system_prompt: sys.clone(),
+            ..Settings::default()
+        };
+        let escaped_text = "\"\\\n\t\x00".repeat(300);
+        let escaped_prev = "prev\"\\\n\t\x02".repeat(120);
+        let escaped_prompt = "why\"\\\n\t\x03".repeat(120);
+        let b64 = "A".repeat(4096);
+
+        let text_buf = serialize_chat_request_bytes(&s, UserInput::Text(&escaped_text)).unwrap();
+        assert_eq!(
+            text_buf.0.capacity(),
+            text_buf.0.len(),
+            "Text payload reallocated: len={}, cap={}",
+            text_buf.0.len(),
+            text_buf.0.capacity()
+        );
+        let text_val: Value = serde_json::from_slice(&text_buf).unwrap();
+        assert_eq!(text_val["model"], model);
+        assert_eq!(text_val["reasoning_effort"], "high");
+        assert_eq!(text_val["messages"][0]["content"], sys);
+        assert_eq!(text_val["messages"][1]["content"], escaped_text);
+
+        let fu_buf = serialize_chat_request_bytes(
+            &s,
+            UserInput::FollowUp {
+                base64_jpeg: Some(&b64),
+                prev_answer: Some(&escaped_prev),
+                prompt: &escaped_prompt,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fu_buf.0.capacity(),
+            fu_buf.0.len(),
+            "FollowUp payload reallocated: len={}, cap={}",
+            fu_buf.0.len(),
+            fu_buf.0.capacity()
+        );
+        let fu_val: Value = serde_json::from_slice(&fu_buf).unwrap();
+        assert_eq!(fu_val["model"], model);
+        assert_eq!(fu_val["reasoning_effort"], "high");
+        assert_eq!(fu_val["messages"][0]["content"], sys);
+        assert_eq!(
+            fu_val["messages"][1]["content"][1]["image_url"]["url"],
+            format!("data:image/jpeg;base64,{b64}")
+        );
+        assert_eq!(fu_val["messages"][2]["content"], escaped_prev);
+        assert_eq!(fu_val["messages"][3]["content"], escaped_prompt);
+
+        let img_buf = serialize_chat_request_bytes(&s, UserInput::Image(&b64)).unwrap();
+        assert_eq!(
+            img_buf.0.capacity(),
+            img_buf.0.len(),
+            "Image payload reallocated: len={}, cap={}",
+            img_buf.0.len(),
+            img_buf.0.capacity()
+        );
+        let img_val: Value = serde_json::from_slice(&img_buf).unwrap();
+        assert_eq!(img_val["model"], model);
+        assert_eq!(img_val["reasoning_effort"], "high");
+        assert_eq!(img_val["messages"][0]["content"], sys);
+        assert_eq!(
+            img_val["messages"][1]["content"][1]["image_url"]["url"],
+            format!("data:image/jpeg;base64,{b64}")
+        );
+    }
+
+    #[test]
     fn text_payload_is_text_only_and_uses_active_preset() {
         let s = Settings {
             system_prompt: "sys".into(),
@@ -1591,7 +1837,7 @@ mod tests {
             ..Settings::default()
         };
         let bytes = serialize_chat_request_bytes(&s, UserInput::Text("hello")).unwrap();
-        let raw = String::from_utf8(bytes.clone()).unwrap();
+        let raw = std::str::from_utf8(&bytes).unwrap();
         assert!(!raw.contains("image_url"));
         let val: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(val["stream"], true);
@@ -1680,7 +1926,7 @@ mod tests {
             },
         )
         .unwrap();
-        let raw = String::from_utf8(bytes.clone()).unwrap();
+        let raw = std::str::from_utf8(&bytes).unwrap();
         assert!(!raw.contains("image_url"));
         let val: Value = serde_json::from_slice(&bytes).unwrap();
         let msgs = val["messages"].as_array().unwrap();
@@ -1730,33 +1976,117 @@ mod tests {
     }
 
     #[test]
-    fn retry_and_followup_drop_cloned_capture_arc_and_preserve_last_capture() {
+    fn retry_replays_all_three_last_request_variants_and_zeroizes_on_replace_and_clear() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let s = Settings {
             base_url: String::new(),
             ..Settings::default()
         };
-        let core = AppCore::new(rt.handle().clone(), s, false);
-        let cap = Arc::new("img64".to_string());
-        let weak = Arc::downgrade(&cap);
-        *core.last_capture.lock().unwrap() = Some(Arc::clone(&cap));
+        let core = AppCore::new(rt.handle().clone(), s.clone(), false);
 
+        // 1. Image -> Retry
+        let cap = Arc::new("img64".to_string());
+        let cap_weak = Arc::downgrade(&cap);
+        start_stateless_stream(Arc::clone(&core), Arc::clone(&cap));
+        drop(cap);
+        let evs = core.drain_events();
+        let cap_id = evs
+            .iter()
+            .find_map(|ev| match ev {
+                UiEvent::StreamStarted { label: "Capture", capture_id, .. } => *capture_id,
+                _ => None,
+            })
+            .expect("Capture StreamStarted with capture_id");
         start_retry_stream(Arc::clone(&core));
+        let retry_evs = core.drain_events();
+        assert!(retry_evs.iter().any(|ev| matches!(
+            ev,
+            UiEvent::StreamStarted { label: "Retry", capture_id, .. } if *capture_id == Some(cap_id)
+        )));
+        let stored_img = core.clone_last_request().unwrap();
+        let (cid, inp) = last_request_user_input(&stored_img);
+        assert_eq!(cid, Some(cap_id));
+        let img_bytes = serialize_chat_request_bytes(&s, inp).unwrap();
+        let img_json = std::str::from_utf8(&img_bytes).unwrap();
+        assert!(img_json.contains("data:image/jpeg;base64,img64"));
+        drop(stored_img);
+
+        // 2. Text replaces & zeroizes prior Image -> Retry replays Text without image_url
+        start_text_stream(Arc::clone(&core), "clipboard-text".into());
+        assert!(cap_weak.upgrade().is_none());
+        let _ = core.drain_events();
+        start_retry_stream(Arc::clone(&core));
+        let retry_txt_evs = core.drain_events();
+        assert!(retry_txt_evs.iter().any(|ev| matches!(
+            ev,
+            UiEvent::StreamStarted { label: "Retry", capture_id: None, .. }
+        )));
+        let stored_txt = core.clone_last_request().unwrap();
+        let (cid, inp) = last_request_user_input(&stored_txt);
+        assert_eq!(cid, None);
+        let txt_bytes = serialize_chat_request_bytes(&s, inp).unwrap();
+        let txt_json = std::str::from_utf8(&txt_bytes).unwrap();
+        assert!(txt_json.contains("clipboard-text"));
+        assert!(!txt_json.contains("image_url"));
+        drop(stored_txt);
+
+        // 3a. Follow-up with capture -> Retry replays FollowUp with image + prev + prompt
+        let cap2 = Arc::new("img64-b".to_string());
+        let cap2_weak = Arc::downgrade(&cap2);
         start_followup_stream(
             Arc::clone(&core),
-            Some(Arc::clone(&cap)),
-            Some("prev".into()),
-            "next".into(),
+            Some((7, Arc::clone(&cap2))),
+            Some("prev-ans".into()),
+            "next-q".into(),
         );
-        drop(cap);
+        drop(cap2);
+        let _ = core.drain_events();
+        start_retry_stream(Arc::clone(&core));
+        let retry_fu_img_evs = core.drain_events();
+        assert!(retry_fu_img_evs.iter().any(|ev| matches!(
+            ev,
+            UiEvent::StreamStarted { label: "Retry", capture_id: Some(7), .. }
+        )));
+        let stored_fu_img = core.clone_last_request().unwrap();
+        let (cid, inp) = last_request_user_input(&stored_fu_img);
+        assert_eq!(cid, Some(7));
+        let fu_img_bytes = serialize_chat_request_bytes(&s, inp).unwrap();
+        let fu_img_json = std::str::from_utf8(&fu_img_bytes).unwrap();
+        assert!(fu_img_json.contains("data:image/jpeg;base64,img64-b"));
+        assert!(fu_img_json.contains("prev-ans"));
+        assert!(fu_img_json.contains("next-q"));
+        drop(stored_fu_img);
 
-        let guard = core.last_capture.lock().unwrap();
-        assert!(guard.is_some());
-        assert_eq!(Arc::strong_count(guard.as_ref().unwrap()), 1);
-        drop(guard);
+        // 3b. Text-only Follow-up replaces & zeroizes prior capture -> Retry omits image_url
+        start_followup_stream(
+            Arc::clone(&core),
+            None,
+            Some("text-prev".into()),
+            "text-q".into(),
+        );
+        assert!(cap2_weak.upgrade().is_none());
+        let _ = core.drain_events();
+        start_retry_stream(Arc::clone(&core));
+        let retry_fu_txt_evs = core.drain_events();
+        assert!(retry_fu_txt_evs.iter().any(|ev| matches!(
+            ev,
+            UiEvent::StreamStarted { label: "Retry", capture_id: None, .. }
+        )));
+        let stored_fu_txt = core.clone_last_request().unwrap();
+        let (cid, inp) = last_request_user_input(&stored_fu_txt);
+        assert_eq!(cid, None);
+        let fu_txt_bytes = serialize_chat_request_bytes(&s, inp).unwrap();
+        let fu_txt_json = std::str::from_utf8(&fu_txt_bytes).unwrap();
+        assert!(!fu_txt_json.contains("image_url"));
+        assert!(fu_txt_json.contains("text-prev"));
+        assert!(fu_txt_json.contains("text-q"));
+        drop(stored_fu_txt);
 
+        // Clear zeroizes & makes Retry a no-op
         core.clear_capture_ram();
-        assert!(weak.upgrade().is_none());
+        assert!(!core.has_last_request());
+        start_retry_stream(Arc::clone(&core));
+        assert!(core.drain_events().is_empty());
     }
 
     #[test]
@@ -1818,5 +2148,141 @@ mod tests {
             fu_no_prev_val["messages"][1]["content"][1]["image_url"]["url"],
             expected_uri
         );
+    }
+
+    #[test]
+    fn bounded_body_buf_enforces_strict_models_limit() {
+        let mut exact = BoundedBodyBuf::new(MAX_MODELS_BODY_BYTES, false);
+        let half = vec![b'a'; MAX_MODELS_BODY_BYTES / 2];
+        assert_eq!(exact.push(&half), Ok(false));
+        assert_eq!(exact.push(&half), Ok(false));
+        assert_eq!(exact.into_bytes().len(), MAX_MODELS_BODY_BYTES);
+
+        let mut single_over = BoundedBodyBuf::new(MAX_MODELS_BODY_BYTES, false);
+        let too_big = vec![b'b'; MAX_MODELS_BODY_BYTES + 1];
+        let err = single_over.push(&too_big).unwrap_err();
+        assert!(err.contains("response exceeded"), "got: {err}");
+        assert!(err.contains("2 MiB"), "got: {err}");
+
+        let mut multi_over = BoundedBodyBuf::new(MAX_MODELS_BODY_BYTES, false);
+        let chunk = vec![b'c'; MAX_MODELS_BODY_BYTES];
+        assert_eq!(multi_over.push(&chunk), Ok(false));
+        let err2 = multi_over.push(b"x").unwrap_err();
+        assert!(err2.contains("response exceeded"), "got: {err2}");
+        assert!(err2.contains("2 MiB"), "got: {err2}");
+    }
+
+    #[test]
+    fn check_body_limit_accepts_exact_and_rejects_excess() {
+        assert_eq!(check_body_limit(None, MAX_MODELS_BODY_BYTES), Ok(()));
+        assert_eq!(
+            check_body_limit(Some(MAX_MODELS_BODY_BYTES as u64), MAX_MODELS_BODY_BYTES),
+            Ok(())
+        );
+        let err = check_body_limit(
+            Some(MAX_MODELS_BODY_BYTES as u64 + 1),
+            MAX_MODELS_BODY_BYTES,
+        )
+        .unwrap_err();
+        assert!(err.contains("response exceeded"), "got: {err}");
+        assert!(err.contains("2 MiB"), "got: {err}");
+    }
+
+    #[test]
+    fn bounded_body_buf_truncates_error_body_at_64_kib() {
+        let mut acc = BoundedBodyBuf::new(MAX_ERROR_BODY_BYTES, true);
+        let big = vec![b'e'; MAX_ERROR_BODY_BYTES + 1024];
+        assert_eq!(acc.push(&big), Ok(true));
+        let bytes = acc.into_bytes();
+        assert_eq!(bytes.len(), MAX_ERROR_BODY_BYTES);
+    }
+
+    struct TrackedBytes {
+        buf: Vec<u8>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+        zeroed_on_drop: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl TrackedBytes {
+        fn new(data: &[u8]) -> (Self, Arc<std::sync::atomic::AtomicBool>, Arc<std::sync::atomic::AtomicBool>) {
+            let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let zeroed_on_drop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            (
+                Self {
+                    buf: data.to_vec(),
+                    dropped: Arc::clone(&dropped),
+                    zeroed_on_drop: Arc::clone(&zeroed_on_drop),
+                },
+                dropped,
+                zeroed_on_drop,
+            )
+        }
+    }
+
+    impl AsRef<[u8]> for TrackedBytes {
+        fn as_ref(&self) -> &[u8] {
+            &self.buf
+        }
+    }
+
+    impl AsMut<[u8]> for TrackedBytes {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.buf
+        }
+    }
+
+    impl Drop for TrackedBytes {
+        fn drop(&mut self) {
+            self.zeroed_on_drop
+                .store(self.buf.iter().all(|&b| b == 0), Ordering::SeqCst);
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn zeroizing_body_zeroizes_on_drop_and_early_abort() {
+        let payload = b"data:image/png;base64,secret-screenshot-data";
+        let (tracked, dropped, zeroed) = TrackedBytes::new(payload);
+        let body = zeroizing_body(crate::core::ZeroizeBytes::new(tracked));
+        assert_eq!(body.as_bytes(), Some(&payload[..]));
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(body);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(zeroed.load(Ordering::SeqCst));
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tracked2, dropped2, zeroed2) = TrackedBytes::new(payload);
+        rt.block_on(async move {
+            let client = reqwest::Client::new();
+            let handle = tokio::spawn(async move {
+                let _req = client
+                    .post("https://example.invalid")
+                    .body(zeroizing_body(crate::core::ZeroizeBytes::new(tracked2)));
+                std::future::pending::<()>().await;
+            });
+            tokio::task::yield_now().await;
+            handle.abort();
+            let _ = handle.await;
+        });
+        assert!(dropped2.load(Ordering::SeqCst));
+        assert!(zeroed2.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn zeroizing_body_zeroizes_after_bytes_consumption() {
+        let payload = b"data:image/jpeg;base64,another-secret-frame";
+        let (tracked, dropped, zeroed) = TrackedBytes::new(payload);
+        let mut bytes = zeroizing_body_bytes(crate::core::ZeroizeBytes::new(tracked));
+        let chunk = bytes.split_off(0);
+        assert_eq!(chunk.as_ref(), &payload[..]);
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(bytes);
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(chunk);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(zeroed.load(Ordering::SeqCst));
     }
 }

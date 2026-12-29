@@ -75,6 +75,8 @@ const C_DARK_INK: u32 = rgba(0x02, 0x06, 0x17, 0xff);
 
 pub const HEADER_H: f32 = 40.0;
 pub const FOOTER_H: f32 = 40.0;
+const TABLE_CELL_PX: f32 = 7.0;
+const TABLE_CELL_PY: f32 = 5.0;
 const PAD_X: f32 = 13.0;
 const PAD_Y: f32 = 11.0;
 const SCROLLBAR_W: f32 = 8.0;
@@ -302,6 +304,77 @@ fn build_content_formats(dw: &IDWriteFactory, sizes: ContentFontSizes) -> Result
     })
 }
 
+struct CachedTableCell {
+    layout: IDWriteTextLayout,
+    links: Vec<(u32, u32, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableRowKind {
+    Header,
+    Body(usize),
+}
+
+fn table_cell_rect_and_origin(
+    table_x: f32,
+    row_y: f32,
+    col: usize,
+    col_w: f32,
+    row_h: f32,
+) -> (RectF, f32, f32) {
+    let cell = RectF::new(table_x + col as f32 * col_w, row_y, col_w, row_h);
+    (cell, cell.x + TABLE_CELL_PX, cell.y + TABLE_CELL_PY)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn table_cell_at_point<T>(
+    box_r: RectF,
+    origin_x: f32,
+    origin_y: f32,
+    ncols: usize,
+    col_w: f32,
+    h_row_h: f32,
+    rows: &[(f32, f32, T)],
+    dip_x: f32,
+    dip_y: f32,
+) -> Option<(TableRowKind, usize, RectF, (f32, f32))> {
+    if ncols == 0 || !col_w.is_finite() || col_w <= 0.0 {
+        return None;
+    }
+    let tx = origin_x + box_r.x;
+    let ty = origin_y + box_r.y;
+    if !RectF::new(tx, ty, box_r.w, box_r.h).contains(dip_x, dip_y) {
+        return None;
+    }
+    let col = (((dip_x - tx) / col_w).floor() as usize).min(ncols - 1);
+    if dip_y >= ty && dip_y < ty + h_row_h {
+        let (rect, ox, oy) = table_cell_rect_and_origin(tx, ty, col, col_w, h_row_h);
+        return Some((TableRowKind::Header, col, rect, (ox, oy)));
+    }
+    for (ri, (rel_row_y, row_h, _)) in rows.iter().enumerate() {
+        let ry = origin_y + rel_row_y;
+        if dip_y >= ry && dip_y < ry + row_h {
+            let (rect, ox, oy) = table_cell_rect_and_origin(tx, ry, col, col_w, *row_h);
+            return Some((TableRowKind::Body(ri), col, rect, (ox, oy)));
+        }
+    }
+    None
+}
+
+fn footer_item_rects(w: f32, h: f32) -> [RectF; 6] {
+    let fy = h - FOOTER_H;
+    let col_w = ((w - 20.0) / 3.0).max(0.0);
+    std::array::from_fn(|idx| {
+        let col = (idx % 3) as f32;
+        let row = (idx / 3) as f32;
+        RectF::new(10.0 + col * col_w, fy + 5.0 + row * 17.0, col_w, 14.0)
+    })
+}
+
+fn footer_chip_max_w(col_w: f32) -> f32 {
+    (col_w - 38.0).clamp(18.0, 88.0)
+}
+
 enum CachedOutputItem {
     RichText {
         rel_x: f32,
@@ -351,8 +424,8 @@ enum CachedOutputItem {
         ncols: usize,
         col_w: f32,
         h_row_h: f32,
-        headers: Vec<IDWriteTextLayout>,
-        rows: Vec<(f32, f32, Vec<IDWriteTextLayout>)>,
+        headers: Vec<CachedTableCell>,
+        rows: Vec<(f32, f32, Vec<CachedTableCell>)>,
     },
 }
 
@@ -408,6 +481,17 @@ fn get_brush<'a>(
     }
 }
 
+fn zeroize_u16_vec(buf: &mut Vec<u16>) {
+    let cap = buf.capacity();
+    if cap == 0 {
+        return;
+    }
+    buf.fill(0);
+    buf.resize(cap, 0);
+    std::hint::black_box(buf.as_mut_slice());
+    buf.clear();
+}
+
 fn layout_from_scratch(
     dw: &IDWriteFactory,
     scratch: &mut Vec<u16>,
@@ -424,6 +508,7 @@ fn layout_from_scratch(
             .expect("CreateTextLayout")
     };
     if scratch.capacity() > 64 * 1024 {
+        zeroize_u16_vec(scratch);
         *scratch = Vec::with_capacity(256);
     }
     unsafe {
@@ -460,6 +545,7 @@ impl Drop for Renderer {
     fn drop(&mut self) {
         self.output_cache = None;
         self.field_cache = [None, None, None, None, None];
+        zeroize_u16_vec(&mut self.u16_scratch);
         self.brushes.clear();
         unsafe {
             if !self.mem_dc.is_invalid() {
@@ -1476,8 +1562,7 @@ impl Renderer {
         self.fill_rect(RectF::new(1.0, fy, w - 2.0, FOOTER_H - 1.0), rgba(2, 6, 23, 82));
         self.draw_line(1.0, fy + 0.5, w - 1.0, fy + 0.5, C_BORDER_HAIRLINE, 1.0);
 
-        let cols = if w < 344.0 { 2 } else { 3 };
-        let col_w = (w - 20.0) / cols as f32;
+        let rects = footer_item_rects(w, h);
         let items = [
             (hk.capture_full.as_str(), "Full"),
             (hk.capture_snip.as_str(), "Snip"),
@@ -1486,16 +1571,13 @@ impl Renderer {
             (hk.toggle_tray.as_str(), "Tray"),
             (hk.cancel_clear.as_str(), "Clear"),
         ];
-        for (idx, (key, label)) in items.iter().enumerate() {
-            let col = (idx % cols) as f32;
-            let row = (idx / cols) as f32;
-            let x = 10.0 + col * col_w;
-            let y = fy + 5.0 + row * 17.0;
-            let kw = self.draw_kbd_chip(key, x, y, 14.0);
+        for (slot, (key, label)) in rects.iter().zip(items.iter()) {
+            let chip_max_w = footer_chip_max_w(slot.w);
+            let kw = self.draw_kbd_chip(key, slot.x, slot.y, slot.h, chip_max_w);
             self.draw_text_simple(
                 label,
                 FmtId::Ui10,
-                RectF::new(x + kw + 4.0, y, col_w - kw - 6.0, 14.0),
+                RectF::new(slot.x + kw + 4.0, slot.y, (slot.w - kw - 6.0).max(0.0), slot.h),
                 C_TEXT_MUTED,
                 false,
                 true,
@@ -1504,10 +1586,11 @@ impl Renderer {
         }
     }
 
-    fn draw_kbd_chip(&mut self, text: &str, x: f32, y: f32, h: f32) -> f32 {
+    fn draw_kbd_chip(&mut self, text: &str, x: f32, y: f32, h: f32, max_w: f32) -> f32 {
         let lay = self.layout_text(text, FmtId::Mono10, 120.0, h, false);
         let (tw, _) = Self::measure_layout(&lay);
-        let w = (tw + 8.0).clamp(18.0, 88.0);
+        let cap = max_w.max(18.0);
+        let w = (tw + 8.0).clamp(18.0, cap);
         let r = RectF::new(x, y, w, h);
         self.fill_round(r, 3.0, rgba(255, 255, 255, 20));
         self.stroke_round(r, 3.0, rgba(148, 163, 184, 66), 1.0);
@@ -1723,7 +1806,7 @@ impl Renderer {
             self.stroke_round(rect, 8.0, bd, 1.0);
             self.draw_text_simple(title, FmtId::Ui11Semi, RectF::new(rect.x + 8.0, rect.y + 8.0, rect.w - 16.0, 17.0), if st == BtnState::Normal { C_TEXT_PRIMARY } else { C_WHITE }, false, true, true);
             let key = Self::hk_display(raw_key);
-            self.draw_kbd_chip(key, rect.x + 8.0, rect.y + 30.0, 17.0);
+            self.draw_kbd_chip(key, rect.x + 8.0, rect.y + 30.0, 17.0, (rect.w - 16.0).min(88.0));
             hits.push(HitRegion { rect, id });
         }
         y += 62.0;
@@ -2172,23 +2255,23 @@ impl Renderer {
                 } => {
                     let sr = shift(*box_r);
                     if sr.bottom() >= vp.y - 20.0 && sr.y <= vp.bottom() + 20.0 {
-                        let cell_px = 7.0;
-                        let cell_py = 5.0;
                         if sr.y + h_row_h >= vp.y - 20.0 && sr.y <= vp.bottom() + 20.0 {
                             self.fill_rect(RectF::new(sr.x, sr.y, sr.w, *h_row_h), rgba(30, 41, 59, 210));
-                            for (c, lay) in headers.iter().enumerate() {
-                                self.draw_layout(lay, sr.x + c as f32 * col_w + cell_px, sr.y + cell_py, C_TEXT_HEAD);
+                            for (c, cell) in headers.iter().enumerate() {
+                                let (_, tx, ty) = table_cell_rect_and_origin(sr.x, sr.y, c, *col_w, *h_row_h);
+                                self.draw_layout(&cell.layout, tx, ty, C_TEXT_HEAD);
                             }
                         }
-                        for (ri, (rel_row_y, row_h, r_layouts)) in rows.iter().enumerate() {
+                        for (ri, (rel_row_y, row_h, r_cells)) in rows.iter().enumerate() {
                             let ry = origin_y + rel_row_y;
                             if ry + row_h >= vp.y - 20.0 && ry <= vp.bottom() + 20.0 {
                                 if ri % 2 == 1 {
                                     self.fill_rect(RectF::new(sr.x, ry, sr.w, *row_h), rgba(255, 255, 255, 9));
                                 }
                                 self.draw_line(sr.x, ry, sr.x + sr.w, ry, rgba(148, 163, 184, 46), 1.0);
-                                for (c, lay) in r_layouts.iter().enumerate() {
-                                    self.draw_layout(lay, sr.x + c as f32 * col_w + cell_px, ry + cell_py, C_TEXT_BODY);
+                                for (c, cell) in r_cells.iter().enumerate() {
+                                    let (_, tx, ty) = table_cell_rect_and_origin(sr.x, ry, c, *col_w, *row_h);
+                                    self.draw_layout(&cell.layout, tx, ty, C_TEXT_BODY);
                                 }
                             }
                         }
@@ -2561,20 +2644,18 @@ impl Renderer {
             .max(rows.iter().map(|r| r.len()).max().unwrap_or(0))
             .max(1);
         let col_w = w / ncols as f32;
-        let cell_px = 7.0;
-        let cell_py = 5.0;
 
         let mut cy = y + 2.0;
         let top = cy;
 
-        let mut h_layouts = Vec::with_capacity(ncols);
+        let mut h_cells = Vec::with_capacity(ncols);
         let mut h_max = 18.0 * s;
         for c in 0..ncols {
             let runs = headers.get(c).map(Vec::as_slice).unwrap_or(&[]);
-            let (lay, lh, _) = self.build_rich_layout(
+            let (lay, lh, lr) = self.build_rich_layout(
                 runs,
                 FmtId::MdTableHdr,
-                (col_w - cell_px * 2.0).max(20.0),
+                (col_w - TABLE_CELL_PX * 2.0).max(20.0),
                 sizes.table_inline_code,
                 sizes.inline_math,
             );
@@ -2587,21 +2668,21 @@ impl Renderer {
                 });
             }
             h_max = h_max.max(lh);
-            h_layouts.push(lay);
+            h_cells.push(CachedTableCell { layout: lay, links: lr });
         }
-        let h_row_h = h_max + cell_py * 2.0;
+        let h_row_h = h_max + TABLE_CELL_PY * 2.0;
         cy += h_row_h;
 
         let mut cached_rows = Vec::with_capacity(rows.len());
         for row in rows {
-            let mut r_layouts = Vec::with_capacity(ncols);
+            let mut r_cells = Vec::with_capacity(ncols);
             let mut r_max = 16.0 * s;
             for c in 0..ncols {
                 let runs = row.get(c).map(Vec::as_slice).unwrap_or(&[]);
-                let (lay, lh, _) = self.build_rich_layout(
+                let (lay, lh, lr) = self.build_rich_layout(
                     runs,
                     FmtId::MdTableCell,
-                    (col_w - cell_px * 2.0).max(20.0),
+                    (col_w - TABLE_CELL_PX * 2.0).max(20.0),
                     sizes.table_inline_code,
                     sizes.inline_math,
                 );
@@ -2614,10 +2695,10 @@ impl Renderer {
                     });
                 }
                 r_max = r_max.max(lh);
-                r_layouts.push(lay);
+                r_cells.push(CachedTableCell { layout: lay, links: lr });
             }
-            let row_h = r_max + cell_py * 2.0;
-            cached_rows.push((cy, row_h, r_layouts));
+            let row_h = r_max + TABLE_CELL_PY * 2.0;
+            cached_rows.push((cy, row_h, r_cells));
             cy += row_h;
         }
 
@@ -2626,7 +2707,7 @@ impl Renderer {
             ncols,
             col_w,
             h_row_h,
-            headers: h_layouts,
+            headers: h_cells,
             rows: cached_rows,
         });
         cy + 9.0 * s
@@ -3207,6 +3288,7 @@ impl Renderer {
                 self.field_cache[i] = None;
             }
             let lay = self.layout_text(&display, fmt, inner.w, if field.multiline { 2000.0 } else { inner.h }, field.multiline);
+            zeroize_u16_vec(&mut self.u16_scratch);
             if !field.multiline {
                 unsafe {
                     let _ = lay.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
@@ -3505,6 +3587,34 @@ impl Renderer {
         (Some(track), Some(thumb))
     }
 
+    fn hit_test_layout_links(
+        layout: &IDWriteTextLayout,
+        links: &[(u32, u32, String)],
+        origin_x: f32,
+        origin_y: f32,
+        bounds: RectF,
+        dip_x: f32,
+        dip_y: f32,
+    ) -> Option<String> {
+        if links.is_empty() || !bounds.contains(dip_x, dip_y) {
+            return None;
+        }
+        let mut trailing = windows::core::BOOL(0);
+        let mut inside = windows::core::BOOL(0);
+        let mut m = DWRITE_HIT_TEST_METRICS::default();
+        let ok = unsafe {
+            layout.HitTestPoint(dip_x - origin_x, dip_y - origin_y, &mut trailing, &mut inside, &mut m)
+        };
+        if ok.is_ok() && inside.as_bool() {
+            for (s, e, url) in links {
+                if m.textPosition >= *s && m.textPosition < *e {
+                    return Some(url.clone());
+                }
+            }
+        }
+        None
+    }
+
     pub fn hit_test_link(&self, dip_x: f32, dip_y: f32) -> Option<String> {
         let (ox, oy) = self.last_frame.output_origin?;
         if !self.last_frame.output_vp.contains(dip_x, dip_y) {
@@ -3512,38 +3622,62 @@ impl Renderer {
         }
         let cache = self.output_cache.as_ref()?;
         for item in &cache.items {
-            let CachedOutputItem::RichText {
-                rel_x,
-                rel_y,
-                w,
-                h,
-                layout,
-                links,
-                ..
-            } = item
-            else {
-                continue;
-            };
-            if links.is_empty() {
-                continue;
-            }
-            let lx = ox + rel_x;
-            let ly = oy + rel_y;
-            if !RectF::new(lx, ly, *w, *h).contains(dip_x, dip_y) {
-                continue;
-            }
-            let mut trailing = windows::core::BOOL(0);
-            let mut inside = windows::core::BOOL(0);
-            let mut m = DWRITE_HIT_TEST_METRICS::default();
-            let ok = unsafe {
-                layout.HitTestPoint(dip_x - lx, dip_y - ly, &mut trailing, &mut inside, &mut m)
-            };
-            if ok.is_ok() && inside.as_bool() {
-                for (s, e, url) in links {
-                    if m.textPosition >= *s && m.textPosition < *e {
-                        return Some(url.clone());
+            match item {
+                CachedOutputItem::RichText {
+                    rel_x,
+                    rel_y,
+                    w,
+                    h,
+                    layout,
+                    links,
+                    ..
+                } => {
+                    let lx = ox + rel_x;
+                    let ly = oy + rel_y;
+                    if let Some(url) = Self::hit_test_layout_links(
+                        layout,
+                        links,
+                        lx,
+                        ly,
+                        RectF::new(lx, ly, *w, *h),
+                        dip_x,
+                        dip_y,
+                    ) {
+                        return Some(url);
                     }
                 }
+                CachedOutputItem::Table {
+                    box_r,
+                    ncols,
+                    col_w,
+                    h_row_h,
+                    headers,
+                    rows,
+                } => {
+                    let Some((row_kind, col, cell_rect, (tx, ty))) = table_cell_at_point(
+                        *box_r, ox, oy, *ncols, *col_w, *h_row_h, rows, dip_x, dip_y,
+                    ) else {
+                        continue;
+                    };
+                    let cell = match row_kind {
+                        TableRowKind::Header => headers.get(col),
+                        TableRowKind::Body(ri) => rows.get(ri).and_then(|(_, _, r)| r.get(col)),
+                    };
+                    if let Some(cell) = cell {
+                        if let Some(url) = Self::hit_test_layout_links(
+                            &cell.layout,
+                            &cell.links,
+                            tx,
+                            ty,
+                            cell_rect,
+                            dip_x,
+                            dip_y,
+                        ) {
+                            return Some(url);
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         None
@@ -3612,6 +3746,131 @@ mod tests {
 
         let nan_s = scaled_content_font_sizes(f32::NAN);
         assert_eq!(nan_s, base);
+    }
+
+    fn rect_tuple(r: RectF) -> (f32, f32, f32, f32) {
+        (r.x, r.y, r.w, r.h)
+    }
+
+    #[test]
+    fn table_cell_rect_and_origin_apply_cell_padding() {
+        let (cell, tx, ty) = table_cell_rect_and_origin(12.0, 40.0, 2, 100.0, 28.0);
+        assert_eq!(rect_tuple(cell), (212.0, 40.0, 100.0, 28.0));
+        assert_eq!(tx, 212.0 + TABLE_CELL_PX);
+        assert_eq!(ty, 40.0 + TABLE_CELL_PY);
+    }
+
+    #[test]
+    fn table_cell_at_point_handles_headers_body_scroll_and_bounds() {
+        let box_r = RectF::new(10.0, 20.0, 300.0, 100.0);
+        let rows = [
+            (48.0f32, 32.0f32, ()),
+            (80.0f32, 40.0f32, ()),
+        ];
+        let norm = |hit: Option<(TableRowKind, usize, RectF, (f32, f32))>| {
+            hit.map(|(k, c, r, o)| (k, c, rect_tuple(r), o))
+        };
+        // Unscrolled: table spans x=10..310, y=20..120; header y=20..48; row0 y=48..80; row1 y=80..120.
+        assert_eq!(norm(table_cell_at_point(box_r, 0.0, 0.0, 0, 100.0, 28.0, &rows, 50.0, 30.0)), None);
+        assert_eq!(norm(table_cell_at_point(box_r, 0.0, 0.0, 3, 0.0, 28.0, &rows, 50.0, 30.0)), None);
+        assert_eq!(norm(table_cell_at_point(box_r, 0.0, 0.0, 3, 100.0, 28.0, &rows, 9.0, 30.0)), None);
+        assert_eq!(norm(table_cell_at_point(box_r, 0.0, 0.0, 3, 100.0, 28.0, &rows, 311.0, 30.0)), None);
+        assert_eq!(norm(table_cell_at_point(box_r, 0.0, 0.0, 3, 100.0, 28.0, &rows, 50.0, 19.0)), None);
+        assert_eq!(norm(table_cell_at_point(box_r, 0.0, 0.0, 3, 100.0, 28.0, &rows, 50.0, 121.0)), None);
+
+        // Header match + right edge clamps to last column.
+        let hdr = norm(table_cell_at_point(box_r, 0.0, 0.0, 3, 100.0, 28.0, &rows, 150.0, 30.0));
+        assert_eq!(
+            hdr,
+            Some((TableRowKind::Header, 1, (110.0, 20.0, 100.0, 28.0), (110.0 + TABLE_CELL_PX, 20.0 + TABLE_CELL_PY)))
+        );
+        let right_edge = table_cell_at_point(box_r, 0.0, 0.0, 3, 100.0, 28.0, &rows, 310.0, 20.0);
+        assert_eq!(right_edge.map(|h| (h.0, h.1)), Some((TableRowKind::Header, 2)));
+
+        // Exact header/body border belongs to Body(0), not Header.
+        let border = norm(table_cell_at_point(box_r, 0.0, 0.0, 3, 100.0, 28.0, &rows, 20.0, 48.0));
+        assert_eq!(
+            border,
+            Some((TableRowKind::Body(0), 0, (10.0, 48.0, 100.0, 32.0), (10.0 + TABLE_CELL_PX, 48.0 + TABLE_CELL_PY)))
+        );
+
+        // Scrolled negative origin_y shifts body rows consistently.
+        let scrolled = norm(table_cell_at_point(box_r, 12.0, -50.0, 3, 100.0, 28.0, &rows, 250.0, 45.0));
+        assert_eq!(
+            scrolled,
+            Some((TableRowKind::Body(1), 2, (222.0, 30.0, 100.0, 40.0), (222.0 + TABLE_CELL_PX, 30.0 + TABLE_CELL_PY)))
+        );
+    }
+
+    #[test]
+    fn footer_item_rects_fit_within_footer_at_min_and_default_widths() {
+        for (w, h) in [(340.0f32, 320.0f32), (343.0, 320.0), (344.0, 320.0), (440.0, 560.0)] {
+            let rects = footer_item_rects(w, h);
+            let fy = h - FOOTER_H;
+            for r in rects {
+                assert!(r.x >= 0.0, "w={w} r.x={}", r.x);
+                assert!(r.right() <= w + 1e-4, "w={w} r.right={}", r.right());
+                assert!(r.y >= fy, "w={w} r.y={} fy={fy}", r.y);
+                assert!(r.bottom() <= h, "w={w} r.bottom={} h={h}", r.bottom());
+                assert!(r.w > 0.0 && r.h == 14.0);
+                let max_chip = footer_chip_max_w(r.w);
+                assert!((18.0..=88.0).contains(&max_chip));
+                assert!(r.w - max_chip - 6.0 >= 32.0 - 1e-4, "w={w} col_w={} max_chip={max_chip}", r.w);
+            }
+            // 3 columns x 2 rows with no horizontal overlap within each row.
+            assert_eq!(rects[0].y, rects[1].y);
+            assert_eq!(rects[1].y, rects[2].y);
+            assert_eq!(rects[3].y, rects[4].y);
+            assert_eq!(rects[4].y, rects[5].y);
+            assert!(rects[3].y > rects[0].bottom());
+            assert!(rects[0].right() <= rects[1].x + 1e-4);
+            assert!(rects[1].right() <= rects[2].x + 1e-4);
+            assert!(rects[3].right() <= rects[4].x + 1e-4);
+            assert!(rects[4].right() <= rects[5].x + 1e-4);
+        }
+    }
+
+    #[test]
+    fn zeroize_u16_vec_wipes_full_capacity_including_spare_tail() {
+        let mut buf: Vec<u16> = Vec::with_capacity(64);
+        let secret = "sk-live-secret-key-0123456789abcdef";
+        while buf.len() < buf.capacity() {
+            for unit in secret.encode_utf16() {
+                if buf.len() == buf.capacity() {
+                    break;
+                }
+                buf.push(unit);
+            }
+        }
+        let cap = buf.capacity();
+        let ptr = buf.as_ptr();
+        assert!(cap >= 64);
+
+        // Simulate reusing scratch buffer for a shorter string after a long secret.
+        buf.clear();
+        buf.extend("hi".encode_utf16());
+
+        zeroize_u16_vec(&mut buf);
+        assert!(buf.is_empty());
+        assert_eq!(buf.capacity(), cap);
+        assert_eq!(buf.as_ptr(), ptr);
+        for slot in buf.spare_capacity_mut() {
+            assert_eq!(unsafe { slot.assume_init() }, 0u16);
+        }
+
+        // Already-cleared buffer with non-zero spare slots.
+        buf.extend([0x1234u16, 0x5678, 0x9ABC]);
+        buf.clear();
+        zeroize_u16_vec(&mut buf);
+        for slot in buf.spare_capacity_mut() {
+            assert_eq!(unsafe { slot.assume_init() }, 0u16);
+        }
+
+        // Zero-capacity buffer stays unallocated.
+        let mut empty: Vec<u16> = Vec::new();
+        zeroize_u16_vec(&mut empty);
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 0);
     }
 }
 

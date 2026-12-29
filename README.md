@@ -6,8 +6,8 @@
 [![Win32 + Direct2D](.github/badges/ui.svg)](#architecture)
 [![Windows 10 / 11 x64](.github/badges/platform.svg)](#requirements)
 [![WebView2 / Node: Zero](.github/badges/deps.svg)](#architecture)
-[![Single Binary: 3.12 MiB](.github/badges/size.svg)](#download)
-[![Version v0.4.0](.github/badges/version.svg)](https://github.com/SarkLegend/Mark/releases/tag/v0.4.0)
+[![Single Binary: 3.15 MiB](.github/badges/size.svg)](#download)
+[![Version v0.4.1](.github/badges/version.svg)](https://github.com/SarkLegend/Mark/releases/tag/v0.4.1)
 
 Mark captures your active monitor, a selected screen region, or clipboard text directly into RAM, streams Markdown answers from any OpenAI-compatible vision API, and renders them inside a single-process always-on-top overlay excluded from screen capture (`WDA_EXCLUDEFROMCAPTURE`).
 
@@ -17,7 +17,7 @@ Mark captures your active monitor, a selected screen region, or clipboard text d
 
 ## Features
 
-- **Zero-dependency native overlay** — Single-process Win32 + software Direct2D/DirectWrite GUI (`3.12 MiB` release executable). No Tauri, no WebView2, no Node.js, and no runtime installers.
+- **Zero-dependency native overlay** — Single-process Win32 + software Direct2D/DirectWrite GUI (`3.15 MiB` release executable). No Tauri, no WebView2, no Node.js, and no runtime installers.
 - **Stealth & capture exclusion** — Excluded from screen capture via `WDA_EXCLUDEFROMCAPTURE` and hidden from the taskbar. **Stealth** mode passes clicks through without stealing focus; **Interactive** mode lets you resize, drag, scroll, edit settings, and ask follow-ups.
 - **Multi-monitor region snip** — Dedicated native GDI overlay dims the active monitor with bright selection cutout, negative-coordinate and mixed-DPI support, and instant `Esc` or right-click cancellation.
 - **Clipboard analysis & follow-up Q&A** — Send copied text straight to the model (`Ctrl+Alt+V`), ask follow-up questions from the Interactive bottom bar, and step through the last 5 in-RAM answers (`‹ n/m ›`).
@@ -33,7 +33,7 @@ Mark captures your active monitor, a selected screen region, or clipboard text d
 
 | Asset | Size | Notes |
 | --- | ---: | --- |
-| [Mark.exe](https://github.com/SarkLegend/Mark/releases/latest/download/Mark.exe) | 3.12 MiB | Standalone portable Windows x64 binary (`v0.4.0`) |
+| [Mark.exe](https://github.com/SarkLegend/Mark/releases/latest/download/Mark.exe) | 3.15 MiB | Standalone portable Windows x64 binary (`v0.4.1`) |
 | [Mark.exe.sha256](https://github.com/SarkLegend/Mark/releases/latest/download/Mark.exe.sha256) | 75 B | SHA-256 checksum |
 
 Verify the download in PowerShell:
@@ -115,7 +115,7 @@ cargo check
 # Lint check (expect 0 errors, 0 warnings)
 cargo clippy --all-targets -- -D warnings
 
-# Run unit tests (101 tests)
+# Run unit tests (138 tests)
 cargo test
 
 # Build optimized standalone release binary (fat LTO, stripped, panic=abort)
